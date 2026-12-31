@@ -15,6 +15,47 @@ pub fn status_for_event(event: &str) -> Option<&'static str> {
     }
 }
 
+/// Only the subcommand selects exec mode. A prompt, resume ID or option
+/// value containing `exec` does not. Stop at unfamiliar option syntax.
+pub fn is_exec<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        match arg {
+            "exec" | "e" => return true,
+            "--no-daemon" | "--no-alt-screen" | "--strict-config" | "--oss" | "--cloud"
+            | "--search" | "--worktree" | "--approve-for-me" => {}
+            "--config"
+            | "--enable"
+            | "--disable"
+            | "--remote"
+            | "--remote-auth-token-env"
+            | "--env"
+            | "--image"
+            | "--model"
+            | "--local-provider"
+            | "--profile"
+            | "--sandbox"
+            | "--cd"
+            | "--add-dir"
+            | "--ask-for-approval" => {
+                args.next();
+            }
+            _ if arg.starts_with("--") && arg.contains('=') => {}
+            // Short options accept either a separate or attached value.
+            _ if matches!(
+                arg.as_bytes(),
+                [b'-', b'c' | b'i' | b'm' | b'p' | b's' | b'C' | b'a', ..]
+            ) =>
+            {
+                if arg.len() == 2 {
+                    args.next();
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Codex treats a burst of typed text and Enter as a multiline paste.
 /// Explicit paste boundaries keep the final Enter outside the prompt.
 pub fn submit(data: Vec<u8>) -> Vec<u8> {
@@ -49,6 +90,30 @@ pub fn looks_like_process(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_must_be_the_subcommand() {
+        for args in [
+            &["exec", "resume"][..],
+            &["--no-daemon", "exec", "--ephemeral"],
+            &["-C", "project space", "--model=small", "e"],
+            &["-pwork", "-c", "key=value", "exec"],
+        ] {
+            assert!(is_exec(args.iter().copied()), "{args:?}");
+        }
+        for args in [
+            &["--no-daemon"][..],
+            &["resume", "exec"],
+            &["--model", "exec"],
+            &["--profile=e", "hello"],
+            &["--", "exec"],
+            &["explain exec"],
+            &["exec-server"],
+            &["--unknown", "exec"],
+        ] {
+            assert!(!is_exec(args.iter().copied()), "{args:?}");
+        }
+    }
 
     #[test]
     fn maps_hook_and_notify_events() {

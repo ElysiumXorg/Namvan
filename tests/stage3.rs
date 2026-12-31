@@ -432,6 +432,117 @@ fn codex_session_start_is_not_turn_completion() {
 }
 
 #[test]
+fn codex_exec_stays_working_past_the_interactive_idle_window() {
+    let h = Harness::new();
+    let tool = h.agent_script("codex", "stty -echo; echo READY; read -r end; exit 17");
+    let path = tool.to_str().unwrap();
+    h.run_ok(&["start", "--name", "job", "--", path, "exec", "--ephemeral"]);
+    h.run_ok(&[
+        "start",
+        "--name",
+        "shell",
+        "--",
+        "sh",
+        "-c",
+        r#""$1" --no-daemon exec --ephemeral; echo BACK; exec cat"#,
+        "sh",
+        path,
+    ]);
+    h.wait_info("shell", "\"agent\":\"codex\"", Duration::from_secs(3));
+    let mut waiter = h
+        .cmd()
+        .args(["wait", "shell", "--until", "idle", "--timeout", "20000"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // A quiet editor launched later must settle while both jobs are still running.
+    h.run_ok(&[
+        "start",
+        "--name",
+        "editor",
+        "--",
+        path,
+        "--no-daemon",
+        "resume",
+        "exec",
+    ]);
+    h.run_ok(&["wait", "editor", "--until", "idle", "--timeout", "12000"]);
+    for name in ["job", "shell"] {
+        let out = h
+            .cmd()
+            .args(["wait", name, "--until", "idle", "--timeout", "500"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{name} reported idle");
+        let info = h.info(name);
+        assert!(
+            info.contains("\"agent\":\"codex\"") && info.contains("\"status\":\"working\""),
+            "{info}"
+        );
+        h.run_ok(&[
+            "msg",
+            "send",
+            name,
+            "--input",
+            "--safe",
+            "--",
+            "pending-marker",
+        ]);
+    }
+    assert!(waiter.try_wait().unwrap().is_none());
+    h.run_ok(&["send", "job", "--", "finish"]);
+    assert_eq!(h.run_ok(&["wait", "job"]).trim(), "17");
+    h.run_ok(&["send", "shell", "--", "return"]);
+    assert!(waiter.wait().unwrap().success());
+    assert!(h.info("shell").contains("\"state\":\"running\""));
+    for name in ["job", "shell"] {
+        assert!(h.info(name).contains("\"cancelled_input\":1"));
+        assert!(!h.run_ok(&["read", name]).contains("pending-marker"));
+    }
+}
+
+#[test]
+fn codex_exec_output_is_not_an_interactive_prompt() {
+    let h = Harness::new();
+    let tool = h.agent_script(
+        "codex",
+        r#"stty -echo; echo 'Do you want to proceed?'; read -r line; echo "got:$line""#,
+    );
+    h.run_ok(&[
+        "start",
+        "--name",
+        "shell",
+        "--",
+        "sh",
+        "-c",
+        r#""$1" --no-daemon e; exec cat"#,
+        "sh",
+        tool.to_str().unwrap(),
+    ]);
+    h.wait_info("shell", "\"agent\":\"codex\"", Duration::from_secs(3));
+    let dialog = h
+        .cmd()
+        .args(["wait", "shell", "--until", "waiting", "--timeout", "1200"])
+        .output()
+        .unwrap();
+    assert!(
+        !dialog.status.success(),
+        "job output was treated as a prompt"
+    );
+    h.run_ok(&["msg", "send", "shell", "--input", "--safe", "--", "queued"]);
+    h.run_ok(&[
+        "msg", "send", "shell", "--input", "--force", "--", "explicit",
+    ]);
+    h.wait_info("shell", "\"status\":\"idle\"", Duration::from_secs(4));
+    let output = h.run_ok(&["read", "shell"]);
+    assert!(
+        output.contains("got:explicit") && !output.contains("queued"),
+        "{output}"
+    );
+    assert!(h.info("shell").contains("\"cancelled_input\":1"));
+}
+
+#[test]
 fn codex_returning_to_a_shell_releases_fallback_status() {
     use std::os::unix::fs::PermissionsExt;
     let h = Harness::new();

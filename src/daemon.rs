@@ -129,6 +129,8 @@ struct Session {
     program: String,
     private: bool,
     direct_agent: Option<detect::AgentKind>,
+    // Live invocation mode only. Saved conversations and hooks still use "codex".
+    codex_exec: bool,
     screen_prompt: Option<bool>,
     cwd: Option<String>,
     run: RunState,
@@ -173,6 +175,14 @@ impl Session {
         }
     }
 
+    fn set_codex_exec(&mut self, active: bool) {
+        if self.codex_exec != active {
+            // The editor and a one-shot job can have the same agent label.
+            self.cancel_input();
+            self.codex_exec = active;
+        }
+    }
+
     /// An agent kind, its ID and its directory belong to one conversation.
     fn set_agent(&mut self, agent: Option<&'static str>) -> bool {
         if self.agent == agent {
@@ -180,6 +190,9 @@ impl Session {
         }
         self.cancel_input();
         self.agent = agent;
+        if agent != Some("codex") {
+            self.codex_exec = false;
+        }
         self.agent_session = None;
         self.private_conversation = None;
         self.last_submit = None;
@@ -910,6 +923,7 @@ impl Daemon {
             program,
             private,
             direct_agent,
+            codex_exec: direct_agent == Some(detect::AgentKind::CodexExec),
             screen_prompt: None,
             cwd: cwd_store,
             run: RunState::Running,
@@ -1517,6 +1531,7 @@ impl Daemon {
             }
             let safe = req.get("safe").and_then(Value::as_bool).unwrap_or(false);
             if safe {
+                self.check_shell_exec(&to);
                 self.detect_for_input(&to);
                 let Some(s) = self.sessions.get_mut(&to) else {
                     self.reply(fd, proto::err(id, "target session not found"));
@@ -1731,6 +1746,9 @@ impl Daemon {
             .and_then(Value::as_i64)
             .unwrap_or(30_000)
             .max(0) as u64;
+        if want == WaitFor::Status(Status::Idle) && self.idle_settled(name) {
+            self.check_shell_exec(name);
+        }
         let Some(session) = self.sessions.get(name) else {
             self.reply(fd, proto::err(id, "session not found"));
             return;
@@ -1883,7 +1901,9 @@ impl Daemon {
             if s.direct_agent.is_none() && !needs_probe {
                 continue;
             }
-            let Some(agent) = s.direct_agent.or_else(|| self.scan.find(s.pid)) else {
+            let detected = s.direct_agent.or_else(|| self.scan.find(s.pid));
+            s.set_codex_exec(detected == Some(detect::AgentKind::CodexExec));
+            let Some(agent) = detected else {
                 // A shell can outlive a Codex child without a SessionEnd hook.
                 if s.agent == Some("codex") && s.status_source != "manual" {
                     if s.agent_session.is_none() {
@@ -1896,6 +1916,14 @@ impl Daemon {
                 continue;
             };
             self.state_dirty |= s.set_agent(Some(agent.as_str()));
+            // A quiet exec is still running, and its output is not an editor
+            // prompt. Only the process returning to the shell releases it.
+            if s.codex_exec {
+                if s.status != Status::Working || s.status_source == "start" {
+                    updates.push((s.name.clone(), Status::Working));
+                }
+                continue;
+            }
             let needs_user = *s
                 .screen_prompt
                 .get_or_insert_with(|| detect::screen_needs_user(agent, &s.term.plain_text()));
@@ -1928,8 +1956,8 @@ impl Daemon {
                     .last_user_input
                     .map(|at| now.duration_since(at) >= Duration::from_millis(SAFE_INPUT_QUIET_MS))
                     .unwrap_or(true);
-                let agent_ready =
-                    s.agent.is_none() || matches!(s.status, Status::Waiting | Status::Idle);
+                let agent_ready = !s.codex_exec
+                    && (s.agent.is_none() || matches!(s.status, Status::Waiting | Status::Idle));
                 quiet && agent_ready && s.run == RunState::Running && s.pty_in.is_empty()
             };
             if !ready {
@@ -2722,6 +2750,7 @@ impl Daemon {
                 program,
                 private: false,
                 direct_agent: None,
+                codex_exec: false,
                 screen_prompt: None,
                 cwd,
                 run: RunState::Exited,
@@ -2934,6 +2963,28 @@ impl Daemon {
         )
     }
 
+    /// A shell can start a new exec between sweeps while it still looks ready.
+    /// Check before granting an immediate idle wait or accepting safe input.
+    fn check_shell_exec(&mut self, name: &str) {
+        let Some(s) = self.sessions.get_mut(name) else {
+            return;
+        };
+        if s.run != RunState::Running
+            || s.direct_agent.is_some()
+            || s.codex_exec
+            || s.last_hook.is_some()
+            || (s.agent.is_some() && s.status == Status::Working)
+        {
+            return;
+        }
+        self.scan = detect::Scan::default();
+        if self.scan.find(s.pid) == Some(detect::AgentKind::CodexExec) {
+            self.state_dirty |= s.set_agent(Some("codex"));
+            s.set_codex_exec(true);
+            self.apply_status(name, Status::Working, "fallback");
+        }
+    }
+
     fn detect_for_input(&mut self, name: &str) {
         if let Some(s) = self.sessions.get_mut(name) {
             if s.agent.is_none() {
@@ -2954,6 +3005,7 @@ impl Daemon {
             return data;
         };
         if s.agent == Some("codex")
+            && !s.codex_exec
             && s.term.bracketed_paste()
             && (s.direct_agent.is_some() || self.scan.find(s.pid) == Some(detect::AgentKind::Codex))
         {
@@ -3038,6 +3090,38 @@ mod tests {
         assert_eq!(waiters[0].fd, 8);
         daemon.cleanup();
         fs::remove_dir(home).unwrap();
+    }
+
+    #[test]
+    fn idle_wait_checks_for_a_new_shell_exec_between_sweeps() {
+        use std::process::{Command, Stdio};
+
+        let home = std::env::temp_dir().join(format!("namvan-exec-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let mut daemon = Daemon::bind(&home).unwrap();
+        daemon.restore_state(&json::parse(r#"{"sessions":[{"name":"shell"}]}"#).unwrap());
+        // Populate the shared scan before the new job exists.
+        let _ = daemon.scan.find(0);
+        let script = home.join("codex");
+        fs::write(&script, "read -r line\n").unwrap();
+        let mut job = Command::new("sh")
+            .arg(script)
+            .arg("exec")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let s = daemon.sessions.get_mut("shell").unwrap();
+        s.pid = job.id() as i32;
+        s.run = RunState::Running;
+        s.status = Status::Idle;
+        let req = json::parse(r#"{"op":"wait_status","name":"shell","status":"idle"}"#).unwrap();
+        daemon.handle_request(7, req);
+        job.wait().unwrap();
+        let s = &daemon.sessions["shell"];
+        assert_eq!(s.status, Status::Working);
+        assert_eq!(s.status_waiters.len(), 1);
+        daemon.cleanup();
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

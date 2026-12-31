@@ -8,6 +8,7 @@
 - Keep pi dialogs waiting past the 20-second fallback timeout and resume pi in the directory where the conversation started, including after `cd` on macOS.
 - Ignore Codex hooks from outside the session, use `--no-daemon` for bare Codex launches and resume, and keep the conversation directory after the shell moves.
 - Submit Codex prompts with bracketed paste and Enter, wait past session startup, and distinguish Codex help from prompts that need input.
+- Keep quiet `codex exec` jobs working without hooks. Do not treat their output as an interactive prompt or pass queued safe input to the shell when the job ends.
 - Keep hooks, messages and child sessions tied to the original session across renames and name reuse. Detach children when their parent is removed.
 - Cancel queued input when the conversation or foreground job changes and show the cancellation count in `list` and `info`.
 - Ignore agent names in ordinary command arguments and discard the previous conversation ID when switching agents.

@@ -12,6 +12,7 @@ use std::process::Command;
 pub enum AgentKind {
     Claude,
     Codex,
+    CodexExec,
     Pi,
 }
 
@@ -19,7 +20,7 @@ impl AgentKind {
     pub fn as_str(self) -> &'static str {
         match self {
             AgentKind::Claude => "claude",
-            AgentKind::Codex => "codex",
+            AgentKind::Codex | AgentKind::CodexExec => "codex",
             AgentKind::Pi => "pi",
         }
     }
@@ -73,16 +74,20 @@ fn kind_from_argv<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<AgentKi
             !arg.contains('=') && !matches!(*arg, "-i" | "--ignore-environment" | "--")
         })?;
     }
-    match program.rsplit('/').next()? {
-        "node" | "nodejs" | "bun" | "sh" | "bash" | "zsh" => {
-            let script = args.next()?;
-            if script.starts_with('-') {
-                return None;
-            }
-            kind_from_token(script)
+    if matches!(
+        program.rsplit('/').next()?,
+        "node" | "nodejs" | "bun" | "sh" | "bash" | "zsh"
+    ) {
+        program = args.next()?;
+        if program.starts_with('-') {
+            return None;
         }
-        _ => kind_from_token(program),
     }
+    let kind = kind_from_token(program)?;
+    if kind == AgentKind::Codex && codex::is_exec(args) {
+        return Some(AgentKind::CodexExec);
+    }
+    Some(kind)
 }
 
 fn kind_from_token(token: &str) -> Option<AgentKind> {
@@ -309,6 +314,32 @@ mod tests {
             Some(AgentKind::Pi)
         );
         assert_eq!(kind_from_cmd(&["sh".into()]), None);
+    }
+
+    #[test]
+    fn exec_mode_follows_the_codex_program_not_arbitrary_arguments() {
+        for args in [
+            &["codex", "exec"][..],
+            &[
+                "/bin/sh",
+                "/tools/codex",
+                "--no-daemon",
+                "exec",
+                "--ephemeral",
+            ],
+            &["env", "MODE=x", "node", "/bin/codex", "e"],
+        ] {
+            assert_eq!(
+                kind_from_argv(args.iter().copied()),
+                Some(AgentKind::CodexExec)
+            );
+        }
+        assert_eq!(AgentKind::CodexExec.as_str(), "codex");
+        assert_eq!(kind_from_argv(["sh", "-c", "codex exec"].into_iter()), None);
+        assert_eq!(
+            kind_from_argv(["pi", "exec"].into_iter()),
+            Some(AgentKind::Pi)
+        );
     }
 
     #[test]

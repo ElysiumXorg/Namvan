@@ -144,7 +144,11 @@ When a hook reports a new conversation ID, Namvan saves its working directory wi
 
 If hooks or the extension are not installed, namvan still looks for a `claude`, `codex`, or `pi` process in the session, including pi started from a shell and pi installed through npm or as a standalone binary. It then uses recent terminal output plus a few permission phrases on the screen. Hook reports take precedence for 20 seconds. A pi dialog is the exception: it stays `waiting` until the next status report or exit, even if the screen is quiet.
 
-`namvan send` and `namvan msg send --input` submit Codex and pi prompts with Enter. With Codex, Namvan uses bracketed paste when the terminal requests it. `send --no-enter` sends the original bytes. `namvan wait --until idle` waits for queued input and does not mistake Codex session startup for a finished turn.
+Without hooks, Namvan treats a detected `codex exec` (or `codex e`) as a running job, not an editor. Silence and prompt-like output do not make the job ready for input. `msg send --input --safe` stays queued and is cancelled when the job ends, not sent to the next reader. Mailbox delivery is unaffected.
+
+If `codex exec` is the session command, use `namvan wait NAME` for its exit code. The session ends as `done`, not `idle`. If you launch it inside a shell, `wait NAME --until idle` can finish when the job returns to the shell. A plain `wait NAME` then waits for the shell itself to exit.
+
+`namvan send` and `namvan msg send --input` submit interactive Codex and pi prompts with Enter. With Codex, Namvan uses bracketed paste when the terminal requests it. `send --no-enter` sends the original bytes. `namvan wait --until idle` waits for queued input and does not mistake Codex session startup for a finished turn.
 
 ## Collaboration guide
 
