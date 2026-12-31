@@ -2214,21 +2214,29 @@ fn message_json(m: &Message) -> Value {
 impl Daemon {
     fn persist_if_due(&mut self) {
         let elapsed = self.last_persist.elapsed();
-        if self.state_dirty && elapsed >= Duration::from_secs(2) {
-            self.persist_now();
-        } else if elapsed >= Duration::from_secs(5) {
-            // PTY output and a silent chdir can both change the saved snapshot.
-            // Leave idle screens alone instead of serializing them on every tick.
-            let changed = self.sessions.values().any(|s| {
-                s.run == RunState::Running
-                    && (s.last_output > self.last_persist
-                        || live_cwd(s.pid).is_some_and(|cwd| s.cwd.as_ref() != Some(&cwd)))
-            });
-            if changed {
-                self.persist_now();
-            } else {
-                self.last_persist = Instant::now();
+        let interval = if self.state_dirty { 2 } else { 5 };
+        if elapsed < Duration::from_secs(interval) {
+            return;
+        }
+        // Sample live directories on the timer, not in the initial save: between
+        // fork and chdir the child still has the daemon's working directory.
+        for s in self
+            .sessions
+            .values_mut()
+            .filter(|s| s.run == RunState::Running)
+        {
+            self.state_dirty |= s.last_output > self.last_persist;
+            if let Some(cwd) = live_cwd(s.pid) {
+                if s.cwd.as_ref() != Some(&cwd) {
+                    s.cwd = Some(cwd);
+                    self.state_dirty = true;
+                }
             }
+        }
+        if self.state_dirty {
+            self.persist_now();
+        } else {
+            self.last_persist = Instant::now();
         }
     }
 
@@ -2240,7 +2248,7 @@ impl Daemon {
         let mut names: Vec<String> = self.sessions.keys().cloned().collect();
         names.sort();
         for name in names {
-            let Some(s) = self.sessions.get_mut(&name) else {
+            let Some(s) = self.sessions.get(&name) else {
                 continue;
             };
             let mut item = json::Value::obj();
@@ -2249,11 +2257,6 @@ impl Daemon {
                 "cmd",
                 json::Value::Array(s.cmd.iter().map(|c| json::s(c)).collect()),
             );
-            if s.run == RunState::Running {
-                if let Some(cwd) = live_cwd(s.pid) {
-                    s.cwd = Some(cwd);
-                }
-            }
             match &s.cwd {
                 Some(cwd) => item.set("cwd", json::s(cwd)),
                 None => item.set("cwd", json::Value::Null),

@@ -300,7 +300,7 @@ fn resume_pi_uses_session_flag_and_saved_directory() {
     fs::create_dir_all(&work).unwrap();
     write_exec(
         &stub_dir.join("pi"),
-        "#!/bin/sh\nprintf 'PI-ARGS:%s\\n' \"$*\"\nprintf 'PI-CWD:%s\\n' \"$PWD\"\nsleep 20\n",
+        "#!/bin/sh\nif [ \"$1\" = --session ]; then pwd -P > \"$HOME/resume-cwd\"; fi\nprintf 'PI-ARGS:%s\\n' \"$*\"\nsleep 20\n",
     );
     let path = format!(
         "{}:{}",
@@ -371,10 +371,9 @@ fn resume_pi_uses_session_flag_and_saved_directory() {
     );
     wait_screen(&h, "agent", "PI-ARGS:--session sess-pi-9");
     let screen = h.run_ok(&["screen", "agent"]);
-    assert!(
-        screen.contains(&format!("PI-CWD:{}", work.display())),
-        "{screen}"
-    );
+    // Terminal wrapping and macOS's /var symlink must not affect the comparison.
+    let cwd = fs::read_to_string(h.user_home.join("resume-cwd")).unwrap();
+    assert_eq!(PathBuf::from(cwd.trim_end()), work.canonicalize().unwrap());
     assert!(
         !screen.contains("secret-flag"),
         "resume replayed the original flags: {screen}"
