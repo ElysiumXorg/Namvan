@@ -21,7 +21,8 @@ HOME = re.compile(r"(?:[/\\]+users[/\\]+|/home/)([\w.-]+)", re.I)
 MOBILE = re.compile(r"(?<![\w.])(?:\+?62|0)[ -]?8[1-9](?:[ -]?\d){7,11}(?!\w)")
 SENSITIVE_PATH = re.compile(
     r"(?:^|/)\s*(?:\.env(?:\..*)?|private-patterns|\.netrc|\.npmrc|id_rsa|id_ed25519|"
-    r"namvan\.log(?:\.previous)?|state\.json|target/.*)$|"
+    r"namvan\.log(?:\.previous)?|(?:state|recovery)\.(?:json|tmp)|(?:\.namvan|target)/.*)$|"
+    r"\.namvan-bak-[0-9]+$|"
     r"\.(?:key|pem|p12|pfx|p8|keychain-db|log|crash|ips|zip|tar|gz|xz|7z|rar|dmg|pdf)$", re.I | re.S
 )
 SKIP_CI = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|^\s*skip-checks\s*:\s*true\b", re.I | re.M)

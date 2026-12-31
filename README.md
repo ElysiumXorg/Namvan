@@ -238,6 +238,8 @@ For the solo workflow, stage and review the intended changes, then run `scripts/
 
 The scanner checks whole blobs, names, messages and identities. It flags likely credentials, non-public email addresses, personal home paths, Indonesian mobile numbers, sensitive file types and content it cannot read as UTF-8. Use a GitHub noreply commit address to keep personal mail out of history. Reports identify a rule and a Git object rather than quoting the match. To locate a blob locally, use `git rev-list --objects --all` or `git ls-files --stage`.
 
+Keep runtime data outside the repository. `.gitignore` helps prevent accidental staging, but the scanner also checks paths in the index and history, including files added by force or deleted later. It flags `.namvan/`, `state.json`, `recovery.json`, their `state.tmp` and `recovery.tmp` files, Namvan logs, and backups ending in `.namvan-bak-<digits>` even when the contents look harmless.
+
 For additional private terms, use `.git/info/private-patterns` (one literal per line, `#` starts a comment). Never commit this list. CI can use the optional repository secret `NAMVAN_PRIVATE_PATTERNS` in the same format on trusted `main` runs. Pull requests and other branches use only public rules.
 
 CI scans the fetched history before tests and packaging, checks pull request titles and descriptions, and repeats the scan weekly. CI runs **after** a push: if a real credential has already left your machine, revoke or rotate it. Deleting a file in a later commit does not remove the original from history.

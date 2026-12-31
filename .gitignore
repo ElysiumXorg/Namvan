@@ -2,3 +2,13 @@
 **/*.rs.bk
 __pycache__/
 .DS_Store
+
+# Runtime data and backups created by agent setup and guide installation
+.namvan/
+state.json
+state.tmp
+recovery.json
+recovery.tmp
+namvan.log
+namvan.log.previous
+*.namvan-bak-*[0-9]
