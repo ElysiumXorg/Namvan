@@ -163,6 +163,7 @@ pub struct Term {
     utf8_need: usize,
     charset_graphics: bool,
     scrollback: VecDeque<Vec<Cell>>,
+    scrollback_bytes: usize,
     scrollback_lines: usize,
     scrollback_bytes_cap: usize,
     replies: Vec<u8>,
@@ -181,6 +182,14 @@ pub struct Screen {
     pub mouse_mode: u16,
     pub cells: Vec<Cell>,
     pub scrollback_len: u32,
+}
+
+impl Screen {
+    pub fn row(&self, row: u16) -> &[Cell] {
+        let width = self.cols as usize;
+        let start = row as usize * width;
+        self.cells.get(start..start + width).unwrap_or_default()
+    }
 }
 
 impl Term {
@@ -216,6 +225,7 @@ impl Term {
             utf8_need: 0,
             charset_graphics: false,
             scrollback: VecDeque::new(),
+            scrollback_bytes: 0,
             scrollback_lines: scrollback_lines.max(1),
             scrollback_bytes_cap: scrollback_bytes_cap.max(4096),
             replies: Vec::new(),
@@ -797,47 +807,30 @@ impl Term {
     }
 
     fn scroll_up(&mut self, n: usize) {
-        let n = n.max(1);
-        for _ in 0..n {
-            let top = self.scroll_top;
-            let bot = self.scroll_bot;
-            let line = self.grid().row_cells(top);
-            if !self.alt_on && top == 0 {
-                self.push_scrollback(line);
-            }
-            let cols = self.cols;
-            let pen = self.pen;
-            let grid = self.grid_mut();
-            for r in top..bot {
-                for c in 0..cols {
-                    let cell = grid.get(r + 1, c);
-                    grid.set(r, c, cell);
-                }
-            }
-            for c in 0..cols {
-                grid.set(bot, c, Cell::blank(pen));
+        let n = n.clamp(1, self.scroll_bot + 1 - self.scroll_top);
+        if !self.alt_on && self.scroll_top == 0 {
+            for r in 0..n {
+                self.push_scrollback(self.primary.row_cells(r));
             }
         }
+        let start = self.scroll_top * self.cols;
+        let end = (self.scroll_bot + 1) * self.cols;
+        let shift = n * self.cols;
+        let blank = Cell::blank(self.pen);
+        let cells = &mut self.grid_mut().cells;
+        cells.copy_within(start + shift..end, start);
+        cells[end - shift..end].fill(blank);
     }
 
     fn scroll_down(&mut self, n: usize) {
-        let n = n.max(1);
-        for _ in 0..n {
-            let top = self.scroll_top;
-            let bot = self.scroll_bot;
-            let cols = self.cols;
-            let pen = self.pen;
-            let grid = self.grid_mut();
-            for r in (top + 1..=bot).rev() {
-                for c in 0..cols {
-                    let cell = grid.get(r - 1, c);
-                    grid.set(r, c, cell);
-                }
-            }
-            for c in 0..cols {
-                grid.set(top, c, Cell::blank(pen));
-            }
-        }
+        let n = n.clamp(1, self.scroll_bot + 1 - self.scroll_top);
+        let start = self.scroll_top * self.cols;
+        let end = (self.scroll_bot + 1) * self.cols;
+        let shift = n * self.cols;
+        let blank = Cell::blank(self.pen);
+        let cells = &mut self.grid_mut().cells;
+        cells.copy_within(start..end - shift, start + shift);
+        cells[start..start + shift].fill(blank);
     }
 
     fn erase_display(&mut self, mode: usize) {
@@ -973,24 +966,16 @@ impl Term {
     }
 
     fn push_scrollback(&mut self, line: Vec<Cell>) {
-        if line.iter().all(|c| c.is_blank()) && self.scrollback.is_empty() {
-            // Keep leading blank lines out of history until real output arrives.
-        }
+        // Resizes leave lines of different widths. Charge each just once,
+        // rather than walking the entire history for every line of output.
+        self.scrollback_bytes += std::mem::size_of_val(line.as_slice());
         self.scrollback.push_back(line);
-        self.trim_scrollback();
-    }
-
-    fn trim_scrollback(&mut self) {
-        while self.scrollback.len() > self.scrollback_lines {
-            self.scrollback.pop_front();
+        while self.scrollback.len() > self.scrollback_lines
+            || (self.scrollback_bytes > self.scrollback_bytes_cap && self.scrollback.len() > 1)
+        {
+            let old = self.scrollback.pop_front().unwrap();
+            self.scrollback_bytes -= std::mem::size_of_val(old.as_slice());
         }
-        while self.scrollback_bytes() > self.scrollback_bytes_cap && self.scrollback.len() > 1 {
-            self.scrollback.pop_front();
-        }
-    }
-
-    fn scrollback_bytes(&self) -> usize {
-        self.scrollback.iter().map(|line| line.len() * 16).sum()
     }
 }
 
@@ -1279,6 +1264,32 @@ mod tests {
         assert!(t.scrollback_len() >= 1);
         let hist = t.history_text(0, 10);
         assert!(hist.contains("one"), "{hist}");
+    }
+
+    #[test]
+    fn scrolling_respects_margins_and_only_saves_displaced_primary_rows() {
+        let mut t = Term::new(6, 5, 20, 4096);
+        t.feed(b"A\r\nB\r\nC\r\nD\r\nE\x1b[2;4r\x1b[2S");
+        assert_eq!(t.plain_text(), "A\nD\n\n\nE\n");
+        t.feed(b"\x1b[2T");
+        assert_eq!(t.plain_text(), "A\n\n\nD\nE\n");
+        assert_eq!(t.scrollback_len(), 0);
+        t.feed(b"\x1b[?1049halt\x1b[2S\x1b[?1049l\x1b[99S");
+        assert_eq!(t.history_text(0, 20), "A\n\n\nD\nE\n");
+        assert_eq!(t.plain_text(), "\n\n\n\n\n");
+    }
+
+    #[test]
+    fn history_budget_accounts_for_the_width_of_each_saved_line() {
+        let mut t = Term::new(80, 1, 4, 4096);
+        t.feed(b"A\r\nB\r\nC\r\n");
+        assert_eq!(t.history_text(0, 9), "A\nB\nC\n");
+        t.resize(160, 1);
+        t.feed(b"D\r\n");
+        assert_eq!(t.history_text(0, 9), "C\nD\n");
+        t.resize(16, 1);
+        t.feed(b"E\r\nF\r\nG\r\n");
+        assert_eq!(t.history_text(0, 9), "D\nE\nF\nG\n");
     }
 
     #[test]

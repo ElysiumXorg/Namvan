@@ -316,6 +316,79 @@ fn ui_age_ticks_do_not_repaint_a_quiet_pane() {
 }
 
 #[test]
+fn ui_keeps_split_color_and_utf8_sequences_between_reads() {
+    let h = Harness::new();
+    h.run_ok(&[
+        "start",
+        "--name",
+        "stream",
+        "--",
+        "sh",
+        "-c",
+        r"stty -echo; echo READY; read a; printf 'part:\033[3';
+          read b; printf '2mGREEN-\346'; read c; printf '\274\242!\033[0m'; exec cat",
+    ]);
+    let mut ui = UiPty::spawn(&h.home, 28, 100);
+    // Wait for each chunk to be painted, not just written to the PTY.
+    for marker in ["READY", "part:", "GREEN-"] {
+        ui.wait_for(marker, Duration::from_secs(4));
+        ui.buf.clear();
+        ui.write_all(b"\r");
+    }
+    ui.wait_for("!", Duration::from_secs(3));
+    let text = plain(&ui.buf);
+    assert!(text.contains("part:GREEN-漢!"), "{text}");
+    assert!(ui.buf.windows(5).any(|w| w == b"\x1b[32m"));
+}
+
+#[test]
+fn ui_live_edit_does_not_repaint_other_rows() {
+    let h = Harness::new();
+    h.run_ok(&[
+        "start",
+        "--name",
+        "edit",
+        "--",
+        "sh",
+        "-c",
+        r"stty -echo; printf 'STATIONARY\noriginal'; read a; printf '\rEDITED\033[K'; exec cat",
+    ]);
+    let mut ui = UiPty::spawn(&h.home, 28, 100);
+    ui.wait_for("original", Duration::from_secs(4));
+    ui.buf.clear();
+    ui.write_all(b"\r");
+    ui.wait_for("EDITED", Duration::from_secs(3));
+    assert!(!plain(&ui.buf).contains("STATIONARY"));
+    // Closing an overlay still needs a complete repaint.
+    ui.write_all(b"\x02?");
+    ui.wait_for("any other key closes", Duration::from_secs(3));
+    ui.buf.clear();
+    ui.write_all(b"q");
+    ui.wait_for("STATIONARY", Duration::from_secs(3));
+    ui.wait_for("EDITED", Duration::from_secs(3));
+}
+
+#[test]
+fn ui_reattached_in_alternate_screen_returns_to_the_original_shell() {
+    let h = Harness::new();
+    h.run_ok(&[
+        "start",
+        "--name",
+        "alternate",
+        "--",
+        "sh",
+        "-c",
+        r"stty -echo; printf 'PRIMARY\033[?1049hALTERNATE'; read a; printf '\033[?1049l-BACK'; exec cat",
+    ]);
+    h.wait_screen("alternate", "ALTERNATE", Duration::from_secs(3));
+    let mut ui = UiPty::spawn(&h.home, 28, 100);
+    ui.wait_for("ALTERNATE", Duration::from_secs(4));
+    ui.buf.clear();
+    ui.write_all(b"\r");
+    ui.wait_for("PRIMARY-BACK", Duration::from_secs(3));
+}
+
+#[test]
 fn ui_private_session_survives_detach_but_never_reaches_disk() {
     let h = Harness::new();
     let mut ui = UiPty::spawn(&h.home, 24, 100);

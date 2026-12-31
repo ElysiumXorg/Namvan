@@ -22,6 +22,7 @@ extern "C" fn on_winch(_: libc::c_int) {
 }
 
 const PREFIX: u8 = 0x02;
+const INPUT_WAIT: Duration = Duration::from_millis(40);
 const SIDEBAR_DEFAULT: u16 = 30;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -130,7 +131,10 @@ struct Rect {
 struct Pane {
     session: String,
     watch: Option<Conn>,
+    // A screen alone can't resume a partial escape, UTF-8 character or style.
+    term: Option<term::Term>,
     screen: Option<Screen>,
+    previous: Option<Screen>,
     history: Option<Screen>,
     rect: Rect,
 }
@@ -299,16 +303,8 @@ impl Ui {
                 pending_list = Some(self.control.send_request(proto::req(0, "list"))?);
                 self.last_list = Instant::now();
             }
-            if !self.pending_in.is_empty() && self.pending_at.elapsed() > Duration::from_millis(40)
-            {
-                let pending = std::mem::take(&mut self.pending_in);
-                if self.dispatch_bytes(&pending, true)? {
-                    return Ok(0);
-                }
-            }
-            if self.dirty || self.ages_dirty {
-                // Dialogs may overlap the sidebar. Otherwise an age tick need
-                // not erase and repaint every terminal cell behind it.
+            if self.dirty || self.ages_dirty || self.panes.iter().any(|p| p.previous.is_some()) {
+                // Dialogs may overlap both the sidebar and terminal rows.
                 if self.dirty
                     || self.mode != Mode::Live
                     || self.menu.is_some()
@@ -317,7 +313,20 @@ impl Ui {
                     self.draw()?;
                 } else {
                     let mut out = b"\x1b[?25l".to_vec();
-                    self.draw_sidebar(&mut out, self.rows.max(8));
+                    if self.ages_dirty {
+                        self.draw_sidebar(&mut out, self.rows.max(8));
+                    }
+                    for pane in &self.panes {
+                        if pane.previous.is_some() {
+                            self.paint_screen(
+                                &mut out,
+                                pane.rect,
+                                pane.screen.as_ref(),
+                                pane.previous.as_ref(),
+                            );
+                        }
+                    }
+                    out.extend_from_slice(b"\x1b[0m");
                     self.draw_cursor(&mut out);
                     let mut stdout = io::stdout();
                     stdout.write_all(&out)?;
@@ -325,6 +334,9 @@ impl Ui {
                 }
                 self.dirty = false;
                 self.ages_dirty = false;
+                for pane in &mut self.panes {
+                    pane.previous = None;
+                }
             }
 
             let mut fds = vec![
@@ -346,7 +358,9 @@ impl Ui {
                     revents: 0,
                 });
             }
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 250) };
+            let pending_for = (!self.pending_in.is_empty()).then(|| self.pending_at.elapsed());
+            let timeout = input_poll_ms(pending_for);
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if rc < 0 {
                 let err = sys::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -380,6 +394,14 @@ impl Ui {
             }
             if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
                 return Ok(0);
+            }
+            // An expired Escape is a key of its own, even if a second key
+            // became readable while we were drawing or handling the list.
+            if !self.pending_in.is_empty() && self.pending_at.elapsed() >= INPUT_WAIT {
+                let pending = std::mem::take(&mut self.pending_in);
+                if self.dispatch_bytes(&pending, true)? {
+                    return Ok(0);
+                }
             }
             if fds[0].revents & libc::POLLIN != 0 {
                 let mut buf = [0u8; 256];
@@ -1662,7 +1684,9 @@ impl Ui {
                 self.panes.push(Pane {
                     session: name.clone(),
                     watch: None,
+                    term: None,
                     screen: None,
+                    previous: None,
                     history: None,
                     rect: Rect {
                         x: 1,
@@ -1733,24 +1757,37 @@ impl Ui {
             return Ok(());
         };
         read_available_conn(conn)?;
-        let mut local = TermApply::from_screen(pane.screen.clone());
-        loop {
-            match proto::pop_frame(&mut conn.inbuf) {
-                Ok(Some(frame)) => match frame.kind {
-                    proto::KIND_SCREEN => {
-                        if let Ok(screen) = term::decode_screen(&frame.payload) {
-                            local = TermApply::from_decoded(screen);
-                        }
+        let mut updated = false;
+        while let Some(frame) = proto::pop_frame(&mut conn.inbuf).map_err(io::Error::other)? {
+            match frame.kind {
+                proto::KIND_SCREEN => {
+                    let screen = term::decode_screen(&frame.payload).map_err(io::Error::other)?;
+                    let term = pane
+                        .term
+                        .get_or_insert_with(|| term::Term::new(screen.cols, screen.rows, 10, 4096));
+                    term.load_screen(&screen);
+                    updated = true;
+                }
+                proto::KIND_PTY_OUT => {
+                    if let Some(term) = &mut pane.term {
+                        term.feed(&frame.payload);
+                        // Only the daemon answers terminal queries.
+                        let _ = term.take_replies();
+                        updated = true;
                     }
-                    proto::KIND_PTY_OUT => local.feed(&frame.payload),
-                    _ => {}
-                },
-                Ok(None) => break,
-                Err(_) => break,
+                }
+                _ => {}
             }
         }
-        pane.screen = local.screen;
-        self.dirty = true;
+        if let Some(term) = pane.term.as_ref().filter(|_| updated) {
+            // Snapshot once per batch. Compare against the last paint, not
+            // against another update received in the same poll cycle.
+            let old = pane.screen.replace(term.screen());
+            if pane.previous.is_none() {
+                pane.previous = old;
+            }
+            self.dirty |= pane.previous.is_none();
+        }
         Ok(())
     }
 
@@ -2433,21 +2470,26 @@ impl Ui {
             } else {
                 pane.screen.as_ref()
             };
-            self.paint_screen(out, pane.rect, screen);
+            self.paint_screen(out, pane.rect, screen, None);
         }
     }
 
-    fn paint_screen(&self, out: &mut Vec<u8>, rect: Rect, screen: Option<&Screen>) {
+    fn paint_screen(
+        &self,
+        out: &mut Vec<u8>,
+        rect: Rect,
+        screen: Option<&Screen>,
+        previous: Option<&Screen>,
+    ) {
         let (x, y, rows, cols) = inner_of(rect);
         for r in 0..rows {
+            let cells = screen.map(|s| s.row(r)).unwrap_or_default();
+            if previous.is_some_and(|old| old.row(r) == cells) {
+                continue;
+            }
             let seq = format!("\x1b[{};{}H", y + r, x);
             out.extend_from_slice(seq.as_bytes());
-            let cells = screen.and_then(|screen| {
-                let width = screen.cols as usize;
-                let start = r as usize * width;
-                screen.cells.get(start..start + width)
-            });
-            push_row(out, cells.unwrap_or_default(), cols, &self.theme);
+            push_row(out, cells, cols, &self.theme);
         }
     }
 
@@ -3355,41 +3397,6 @@ fn filter_palette<'a>(cmds: &'a [(u8, &'static str)], query: &str) -> Vec<&'a (u
         .collect()
 }
 
-struct TermApply {
-    screen: Option<Screen>,
-    term: Option<crate::term::Term>,
-}
-
-impl TermApply {
-    fn from_screen(screen: Option<Screen>) -> Self {
-        Self { screen, term: None }
-    }
-
-    fn from_decoded(screen: Screen) -> Self {
-        let mut term = crate::term::Term::new(screen.cols, screen.rows, 10, 4096);
-        term.load_screen(&screen);
-        Self {
-            screen: Some(term.screen()),
-            term: Some(term),
-        }
-    }
-
-    fn feed(&mut self, data: &[u8]) {
-        if self.term.is_none() {
-            if let Some(screen) = &self.screen {
-                let mut term = crate::term::Term::new(screen.cols, screen.rows, 10, 4096);
-                term.load_screen(screen);
-                self.term = Some(term);
-            }
-        }
-        if let Some(term) = self.term.as_mut() {
-            term.feed(data);
-            let _ = term.take_replies();
-            self.screen = Some(term.screen());
-        }
-    }
-}
-
 struct RawMode {
     fd: i32,
     orig: libc::termios,
@@ -3447,6 +3454,13 @@ fn read_available_conn(conn: &mut Conn) -> io::Result<()> {
     }
     conn.set_nonblocking(false)?;
     Ok(())
+}
+
+fn input_poll_ms(pending_for: Option<Duration>) -> i32 {
+    // Round the remaining wait up to poll's millisecond resolution.
+    pending_for.map_or(250, |age| {
+        INPUT_WAIT.as_millis().saturating_sub(age.as_millis()) as i32
+    })
 }
 
 enum Token {
@@ -3535,6 +3549,17 @@ fn utf8_len(b: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_deadline_shortens_only_polls_with_partial_input() {
+        assert!(matches!(take_token(b"\x1b", false), Token::NeedMore));
+        assert_eq!(input_poll_ms(None), 250);
+        assert_eq!(input_poll_ms(Some(Duration::ZERO)), 40);
+        assert_eq!(input_poll_ms(Some(Duration::from_micros(39_500))), 1);
+        assert_eq!(input_poll_ms(Some(Duration::from_millis(42))), 0);
+        assert!(matches!(take_token(b"\x1b", true), Token::Ready(1)));
+        assert!(matches!(take_token(b"\x1b[A", false), Token::Ready(3)));
+    }
 
     #[test]
     fn row_reuses_styles_and_resets_them_for_padding() {

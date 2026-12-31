@@ -14,7 +14,8 @@
 - Recover layout and session metadata from `recovery.json` and report save errors while retrying. Retire stale recovery metadata, repair snapshot and log permissions, and preserve unfinished snapshots if no committed copy is usable.
 - Keep exit waits on the original process across renames, release waits on exit or disconnect, and stop polling by name.
 - Keep the UI responsive during delayed list refreshes, restore the terminal on daemon disconnect and avoid repainting quiet panes for sidebar age updates.
-- Share process detection across sessions, check quiet shells less often and reuse prompt matches until the screen changes. On macOS, query only the daemon's process tree.
+- Keep colors and UTF-8 characters intact across partial reads and restore the original shell after joining a full-screen program. Redraw only changed rows during live output, speed up scrolling and handle a lone Escape without waiting for the idle poll.
+- Share process detection across sessions, check quiet shells less often and reuse prompt matches until the screen changes. On macOS, query only the daemon's process tree without spawning `ps` or splitting script paths at spaces.
 
 ## Initial import
 

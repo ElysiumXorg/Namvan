@@ -2114,12 +2114,13 @@ impl Daemon {
     }
 
     fn deliver_pty_out(&mut self, name: &str, data: &[u8]) {
-        let (attach, followers, watchers, replies) = {
+        let (attach, followers, watchers, replies, left_alt) = {
             let Some(s) = self.sessions.get_mut(name) else {
                 return;
             };
             s.last_output = Instant::now();
             s.scrollback.push(data);
+            let was_alt = s.term.alt_screen();
             s.term.feed(data);
             s.screen_prompt = None;
             let replies = s.term.take_replies();
@@ -2128,6 +2129,7 @@ impl Daemon {
                 s.followers.clone(),
                 s.watchers.clone(),
                 replies,
+                was_alt && !s.term.alt_screen(),
             )
         };
         if !replies.is_empty() {
@@ -2141,6 +2143,11 @@ impl Daemon {
         }
         for fd in watchers {
             self.queue_pty_out(fd, data);
+        }
+        // A watch opened in the alternate screen never saw the primary
+        // grid or its saved cursor. Send the restored grid after these bytes.
+        if left_alt {
+            self.send_screen_to_watchers(name);
         }
     }
 
@@ -2361,13 +2368,14 @@ impl Daemon {
         let Some(session) = self.sessions.get(name) else {
             return;
         };
-        let watchers = session.watchers.clone();
-        let payload = term::encode_screen(&session.term.screen());
-        for fd in watchers {
-            let frame = Frame {
-                kind: proto::KIND_SCREEN,
-                payload: payload.clone(),
-            };
+        if session.watchers.is_empty() {
+            return;
+        }
+        let frame = Frame {
+            kind: proto::KIND_SCREEN,
+            payload: term::encode_screen(&session.term.screen()),
+        };
+        for fd in session.watchers.clone() {
             self.queue_frame(fd, &frame);
         }
     }

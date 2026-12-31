@@ -5,7 +5,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::fs;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,19 +103,8 @@ struct ProcInfo {
     agent: Option<AgentKind>,
 }
 
-fn process_table() -> HashMap<i32, ProcInfo> {
-    #[cfg(target_os = "linux")]
-    {
-        linux_table()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        ps_table()
-    }
-}
-
 #[cfg(target_os = "linux")]
-fn linux_table() -> HashMap<i32, ProcInfo> {
+fn process_table() -> HashMap<i32, ProcInfo> {
     let mut out = HashMap::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return out;
@@ -147,18 +136,20 @@ fn parse_ppid(stat: &str) -> Option<i32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Listing every command on a busy Mac stalls the PTY loop. Collect only
-/// descendants of this daemon, including shell jobs in other process groups.
+/// Walk only this daemon's descendants, including jobs in other process
+/// groups. Even a PID-filtered `ps` can stall input and loses argv boundaries.
 #[cfg(target_os = "macos")]
-fn daemon_descendants() -> Vec<i32> {
+fn process_table() -> HashMap<i32, ProcInfo> {
+    let mut out = HashMap::new();
     let root = std::process::id() as i32;
     let capacity = unsafe { libc::proc_listchildpids(root, std::ptr::null_mut(), 0) };
-    if capacity <= 0 {
-        return Vec::new();
+    let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+    if capacity <= 0 || arg_max <= 0 {
+        return out;
     }
+    let mut buf = vec![0u8; arg_max as usize];
     let mut children = vec![0i32; capacity as usize + 1];
     let mut pids = vec![root];
-    let mut seen = std::collections::HashSet::from([root]);
     let mut i = 0;
     while i < pids.len() {
         let n = unsafe {
@@ -169,34 +160,67 @@ fn daemon_descendants() -> Vec<i32> {
             )
         };
         for &child in children.iter().take(n.max(0) as usize) {
-            if child > 0 && seen.insert(child) {
+            if child > 0 && child != root && !out.contains_key(&child) {
+                let agent = macos_agent(child, &mut buf);
+                out.insert(
+                    child,
+                    ProcInfo {
+                        ppid: pids[i],
+                        agent,
+                    },
+                );
                 pids.push(child);
             }
         }
         i += 1;
     }
-    pids.swap_remove(0);
-    pids
+    out
 }
 
-#[cfg(not(target_os = "linux"))]
-fn ps_table() -> HashMap<i32, ProcInfo> {
+#[cfg(target_os = "macos")]
+fn macos_agent(pid: i32, buf: &mut [u8]) -> Option<AgentKind> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut len = buf.len();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // The kernel can also return environment bytes. Never interpret those
+    // as arguments, and wipe the scratch space even on a partial read.
+    let agent = if rc == 0 && len <= buf.len() {
+        kind_from_procargs(&buf[..len])
+    } else {
+        len = buf.len();
+        None
+    };
+    unsafe { libc::memset_s(buf.as_mut_ptr().cast(), buf.len(), 0, len) };
+    agent
+}
+
+#[cfg(target_os = "macos")]
+fn kind_from_procargs(data: &[u8]) -> Option<AgentKind> {
+    // Native argc, executable path, NUL padding, then argc NUL-terminated strings.
+    let argc = i32::from_ne_bytes(data.get(..4)?.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let path = &data[4..];
+    let padding = &path[path.iter().position(|&b| b == 0)?..];
+    let argv = &padding[padding.iter().position(|&b| b != 0)?..];
+    let args = argv.split_inclusive(|&b| b == 0).take(argc as usize);
+    kind_from_argv(args.map_while(|arg| std::str::from_utf8(arg.strip_suffix(&[0])?).ok()))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_table() -> HashMap<i32, ProcInfo> {
     let mut out = HashMap::new();
     let mut ps = Command::new("ps");
-    #[cfg(target_os = "macos")]
-    {
-        let pids = daemon_descendants();
-        if pids.is_empty() {
-            return out;
-        }
-        ps.arg("-p").arg(
-            pids.iter()
-                .map(i32::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-    }
-    #[cfg(not(target_os = "macos"))]
     ps.arg("-ax");
     let Ok(output) = ps.args(["-o", "pid=,ppid=,command="]).output() else {
         return out;
@@ -311,6 +335,23 @@ mod tests {
             kind_from_cmd(&["/bin/sh".into(), "/opt/bin/codex".into()]),
             Some(AgentKind::Codex)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preserves_script_paths_and_stops_at_argc() {
+        let kind = |argc: i32, tail: &[u8]| {
+            let mut raw = argc.to_ne_bytes().to_vec();
+            raw.extend_from_slice(b"/bin/sh\0\0\0");
+            raw.extend_from_slice(tail);
+            kind_from_procargs(&raw)
+        };
+        assert_eq!(kind(2, b"sh\0/agent tools/pi\0"), Some(AgentKind::Pi));
+        assert_eq!(kind(2, b"sh\0/pi tools/helper\0"), None);
+        assert_eq!(kind(1, b"sh\0DIR=/tools/pi\0"), None);
+        assert_eq!(kind(2, b"sh\0/tools/pi"), None);
+        assert_eq!(kind(0, b"pi\0"), None);
+        assert_eq!(kind_from_procargs(&[]), None);
     }
 
     #[test]

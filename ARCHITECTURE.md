@@ -94,7 +94,7 @@ Each session has a terminal model beside the raw byte ring. PTY output is applie
 - application cursor mode
 - scrollback lines, capped by line count and a byte budget
 
-A `watch` client receives the current grid as a `Screen` frame, then live bytes. The UI applies those live bytes to a local copy of the same model. Reattach therefore restores the screen from state, not by replaying the raw byte history.
+A `watch` client receives the current grid as a `Screen` frame, then live bytes. Each pane keeps its terminal parser across reads, including partial UTF-8 and escape sequences. When an application leaves the alternate screen, the daemon sends the restored primary grid after the live bytes. A client that joined on the alternate screen never saw the original grid or its saved cursor.
 
 Resize updates the PTY and the model. When the new height still contains the cursor, the top of the screen is kept and blank or trailing rows are dropped from the bottom. Watch clients then receive a fresh snapshot.
 
@@ -118,7 +118,7 @@ A layout is a list of tabs. Each tab is a tree of splits and session leaves, at 
 
 The sidebar can be collapsed, widened, or narrowed. Below 64 columns it hides. Night and day themes recolor chrome and default pane colors. Overlays share one frame, padding, title, and key footer. Mouse clicks select tabs, sessions, and panes. Right-click opens a menu clamped to the screen. Dragging a split or the sidebar edge resizes it.
 
-The UI polls for session changes every 500 ms without blocking input on the reply. A synchronous command on the control connection supersedes an outstanding list refresh. A disconnected daemon ends the UI even if no panes are open. In live mode a change to an elapsed-time label redraws only the visible sidebar, not the terminal panes. Unchanged labels need no redraw. Scroll mode asks the daemon for history lines and paints those cells. Leaving scroll mode returns to the live grid.
+The UI polls for session changes every 500 ms without blocking input on the reply. A synchronous command on the control connection supersedes an outstanding list refresh. A disconnected daemon ends the UI even if no panes are open. In live mode a change to an elapsed-time label redraws only the visible sidebar. The UI compares terminal rows once per batch of watch frames and paints changed rows and the cursor. Layout changes and overlays still use a full redraw. An incomplete key sequence shortens the next poll to the remaining part of the 40 ms input window, so a lone Escape need not wait for the idle poll. Scroll mode asks the daemon for history lines and paints those cells. Leaving scroll mode returns to the live grid.
 
 The UI requires a terminal. It is not a separate binary.
 
@@ -154,7 +154,7 @@ A Codex hook can run in a separate POSIX session from the process that launched 
 
 Pi's `ui_prompt_start` opens a `waiting` span until the next status report (normally `ui_prompt_end`) or exit. When pi is a separate foreground job inside a shell, the daemon remembers its process group so a killed job can release the wait without a closing hook. Other hook reports take precedence over fallback for 20 seconds.
 
-The daemon classifies the executable or a supported interpreter's script at startup, then drops the arguments. Process scans use the same rule, not arbitrary matches in argument text. When a shell needs fallback detection, the first lookup in a 500 ms sweep reads `/proc` on Linux. On macOS it walks the daemon's descendants with `proc_listchildpids` and requests only their command lines in one `ps` call. All sessions share the resulting PID-to-agent map. Quiet shells are probed together every five seconds; input, output and pending status waits trigger the faster check. The prompt match is cached until output or a resize changes the screen. A permission phrase means `waiting`; otherwise output within six seconds means `working`, then `idle`.
+The daemon classifies the executable or a supported interpreter's script at startup, then drops the arguments. Process scans use the same rule, not arbitrary matches in argument text. When a shell needs fallback detection, the first lookup in a 500 ms sweep reads `/proc` on Linux. On macOS it walks the daemon's descendants with `proc_listchildpids` and reads argument boundaries directly with `KERN_PROCARGS2`, without starting `ps`. The kernel buffer can also contain environment data. Detection uses the argument count, then clears the scratch buffer after each process. All sessions share the resulting PID-to-agent map. Quiet shells are probed together every five seconds; input, output and pending status waits trigger the faster check. The prompt match is cached until output or a resize changes the screen. A permission phrase means `waiting`; otherwise output within six seconds means `working`, then `idle`.
 
 Hook setup is never automatic. `namvan agents setup` runs only for agents on `PATH`. It merges hook groups into the user Claude settings and Codex `hooks.json`, and writes the pi extension under the pi agent directory. It backs up each file it changes, and does not remove hooks or extensions the user already had. `namvan agents uninstall` removes only commands that contain the namvan hook marker and a pi extension that contains the namvan marker.
 
@@ -188,6 +188,8 @@ Attach and follow clients also receive `session_exited` for the session they are
 | Sessions / clients | 32 / 32 |
 | Live children per parent | 8 |
 | Queued safe input messages | 8 |
+
+Scrolling moves the affected grid rows in one copy. History accounts for the cell bytes of each line as it enters or leaves the queue, including lines saved at earlier widths.
 
 The daemon always drains PTY output into the raw ring and the terminal model, even if no client is reading. Each poll cycle reads at most 32 KiB from one PTY so a flood cannot starve other clients. A stalled client fills its outbound queue and is disconnected. The session continues.
 

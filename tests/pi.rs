@@ -160,7 +160,8 @@ fn pi_hook_updates_status_and_session_id() {
 #[test]
 fn detects_pi_started_from_a_shell() {
     let h = Harness::new();
-    let stub_dir = h.user_home.join("bin");
+    // Process discovery must preserve argv boundaries in script paths.
+    let stub_dir = h.user_home.join("agent tools");
     fs::create_dir_all(&stub_dir).unwrap();
     write_exec(&stub_dir.join("pi"), "#!/bin/sh\nsleep 20\n");
     let path = format!(
