@@ -277,6 +277,12 @@ fn build_env(extra: &[(String, String)]) -> io::Result<Vec<CString>> {
         .collect()
 }
 
+/// Signal zero checks existence without sending a signal. A permission
+/// error does not mean the job has exited.
+pub fn group_exited(group: libc::pid_t) -> bool {
+    unsafe { libc::kill(-group, 0) < 0 && sys::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+}
+
 pub fn kill_group(pid: libc::pid_t, sig: libc::c_int) {
     unsafe {
         libc::kill(-pid, sig);

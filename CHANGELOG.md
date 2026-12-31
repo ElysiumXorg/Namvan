@@ -5,6 +5,7 @@
 - Start a private session with `namvan start --private` or `Ctrl-B p`. Command arguments are no longer saved and screen snapshots now require `save_screen=yes`.
 - `list` and `info` show program names without arguments, working directories or conversation IDs, including in JSON output.
 - Choose saved conversations individually. Failed launches keep the original session available for retry.
+- Keep pi dialogs waiting past the 20-second fallback timeout and resume pi in the directory where the conversation started, including after `cd` on macOS.
 - Recover layout and session metadata from `recovery.json` and report save errors while retrying.
 - Share process detection across sessions, check quiet shells less often and reuse prompt matches until the screen changes.
 

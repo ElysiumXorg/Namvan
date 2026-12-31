@@ -393,6 +393,55 @@ fn resume_pi_uses_session_flag_and_saved_directory() {
 }
 
 #[test]
+fn pi_conversation_keeps_the_directory_where_it_started_inside_a_shell() {
+    let h = Harness::new();
+    let project = h.user_home.join("nested project");
+    fs::create_dir(&project).unwrap();
+    let pi = h.user_home.join("pi");
+    write_exec(
+        &pi,
+        r#"#!/bin/sh
+"$1" hook pi '{"hook_event_name":"session_start","session_id":"from-shell"}'
+"#,
+    );
+    // The shell changes directory both before and after the conversation. Neither
+    // the initial directory nor a later sample of the shell belongs to this ID.
+    h.run_ok(&[
+        "start",
+        "--name",
+        "shell",
+        "--",
+        "sh",
+        "-c",
+        r#"cd "$HOME/nested project" && "$HOME/pi" "$1" && cd .. && echo RETURNED && cat"#,
+        "sh",
+        bin().to_str().unwrap(),
+    ]);
+    wait_screen(&h, "shell", "RETURNED");
+    let info = wait_info(&h, "shell", "\"has_agent_session\":true");
+    assert!(!info.contains("nested project") && !info.contains("from-shell"));
+    // Let the timer sample the live shell before shutdown saves the final state.
+    let start = Instant::now();
+    while !fs::read_to_string(h.home.join("state.json"))
+        .unwrap()
+        .contains("from-shell")
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(100));
+    }
+    h.run_ok(&["daemon", "stop"]);
+    let cwd = project.canonicalize().unwrap();
+    for file in ["state.json", "recovery.json"] {
+        let saved = fs::read_to_string(h.home.join(file)).unwrap();
+        assert!(saved.contains("\"agent_session\":\"from-shell\""), "{file}");
+        assert!(
+            saved.contains(&format!("\"cwd\":\"{}\"", cwd.display())),
+            "{file}"
+        );
+    }
+}
+
+#[test]
 fn failed_resume_keeps_the_saved_directory_and_id_for_retry() {
     let h = Harness::new();
     let work = h.user_home.join("project");

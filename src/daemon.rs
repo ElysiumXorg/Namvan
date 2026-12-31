@@ -129,6 +129,7 @@ struct Session {
     last_output: Instant,
     last_user_input: Option<Instant>,
     last_hook: Option<Instant>,
+    pi_dialog_job: Option<libc::pid_t>,
     last_submit: Option<Instant>,
 }
 
@@ -826,6 +827,7 @@ impl Daemon {
             last_output: Instant::now(),
             last_user_input: None,
             last_hook: None,
+            pi_dialog_job: None,
             last_submit: None,
         };
         let info = session_json(&session);
@@ -1449,10 +1451,10 @@ impl Daemon {
             );
             return;
         };
-        if !self.sessions.contains_key(session) {
+        let Some(s) = self.sessions.get_mut(session) else {
             self.reply(fd, proto::err(id, "session not found"));
             return;
-        }
+        };
         let source = req
             .get("source")
             .and_then(Value::as_str)
@@ -1470,19 +1472,25 @@ impl Daemon {
                     "pi" => Some("pi"),
                     _ => None,
                 };
-                if let (Some(agent), Some(s)) = (agent, self.sessions.get_mut(session)) {
+                if let Some(agent) = agent {
                     self.state_dirty |= !s.private && s.agent != Some(agent);
                     s.agent = Some(agent);
                 }
             }
             if let Some(id) = req.get("agent_session").and_then(Value::as_str) {
-                if persist::safe_session_id(id) {
-                    if let Some(s) = self.sessions.get_mut(session) {
-                        if !s.private && s.agent_session.as_deref() != Some(id) {
-                            s.agent_session = Some(id.to_string());
-                            self.state_dirty = true;
+                if !s.private
+                    && persist::safe_session_id(id)
+                    && s.agent_session.as_deref() != Some(id)
+                {
+                    // The shell can change directory before launching pi and
+                    // again before the next checkpoint. Capture it with the ID.
+                    if s.agent == Some("pi") {
+                        if let Some(cwd) = live_cwd(s.pid) {
+                            s.cwd = Some(cwd);
                         }
                     }
+                    s.agent_session = Some(id.to_string());
+                    self.state_dirty = true;
                 }
             }
         }
@@ -1572,6 +1580,15 @@ impl Daemon {
                 s.status_changed = Instant::now();
             }
             s.status_source = source;
+            s.pi_dialog_job = None;
+            if source == "hook" && s.agent == Some("pi") && state == Status::Waiting {
+                // A shell may survive a killed pi. Remember its foreground job
+                // rather than treating a missed process-name match as an exit.
+                let group = unsafe { libc::tcgetpgrp(s.master) };
+                if group > 0 && group != s.pid {
+                    s.pi_dialog_job = Some(group);
+                }
+            }
             if source == "hook" {
                 s.last_hook = Some(Instant::now());
             }
@@ -1626,9 +1643,19 @@ impl Daemon {
         }
         let mut updates = Vec::new();
         for s in self.sessions.values_mut() {
-            if s.run != RunState::Running
-                || s.last_hook
-                    .is_some_and(|at| now.duration_since(at) < Duration::from_secs(20))
+            if s.run != RunState::Running {
+                continue;
+            }
+            // Pi's ui_prompt_start opens a dialog, not a timed activity hint.
+            // Wait for the next report or process exit, not a screen keyword.
+            if s.agent == Some("pi") && s.status_source == "hook" && s.status == Status::Waiting {
+                if probe_idle && s.pi_dialog_job.is_some_and(pty::group_exited) {
+                    updates.push((s.name.clone(), Status::Idle));
+                }
+                continue;
+            }
+            if s.last_hook
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(20))
             {
                 continue;
             }
@@ -2277,7 +2304,9 @@ impl Daemon {
                 continue;
             }
             self.state_dirty |= self.save_screen && s.last_output > self.last_persist;
-            if s.agent.is_none() {
+            // A pi conversation's directory belongs to its ID, not to the
+            // shell that may have taken over the terminal since that report.
+            if s.agent.is_none() || (s.agent == Some("pi") && s.agent_session.is_some()) {
                 continue;
             }
             if let Some(cwd) = live_cwd(s.pid) {
@@ -2456,6 +2485,7 @@ impl Daemon {
                 last_output: Instant::now(),
                 last_user_input: None,
                 last_hook: None,
+                pi_dialog_job: None,
                 last_submit: None,
             };
             if let Some(n) = name
@@ -2668,7 +2698,35 @@ fn live_cwd(pid: i32) -> Option<String> {
             .ok()
             .map(|path| path.display().to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            )
+        };
+        if read != size {
+            return None;
+        }
+        // libc represents the fixed C char buffer as a nested array. Bound
+        // the terminator search to that field even for an incomplete path.
+        let path = &info.pvi_cdir.vip_path;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(path.as_ptr().cast(), std::mem::size_of_val(path))
+        };
+        let cwd = std::ffi::CStr::from_bytes_until_nul(bytes)
+            .ok()?
+            .to_str()
+            .ok()?;
+        cwd.starts_with('/').then(|| cwd.to_owned())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -2678,5 +2736,39 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.sock);
         let _ = fs::remove_file(paths::pid_path(&self.home));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_dialog_outlives_hook_timeout_but_other_reports_expire() {
+        let home = std::env::temp_dir().join(format!("namvan-dialog-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let mut daemon = Daemon::bind(&home).unwrap();
+        daemon.restore_state(
+            &json::parse(r#"{"sessions":[{"name":"dialog","agent":"pi"}]}"#).unwrap(),
+        );
+        let s = daemon.sessions.get_mut("dialog").unwrap();
+        s.run = RunState::Running;
+        s.direct_agent = Some(detect::AgentKind::Pi);
+        s.last_output = Instant::now() - Duration::from_secs(30);
+        for (report, expected) in [
+            (Status::Waiting, Status::Waiting),
+            (Status::Working, Status::Idle),
+        ] {
+            daemon.apply_status("dialog", report, "hook");
+            // Age the report without making the test sleep for twenty seconds.
+            let old = Instant::now() - Duration::from_secs(25);
+            daemon.sessions.get_mut("dialog").unwrap().last_hook = Some(old);
+            daemon.last_scan = old;
+            daemon.last_idle_probe = old;
+            daemon.refresh_agent_status();
+            assert_eq!(daemon.sessions["dialog"].status, expected);
+        }
+        daemon.cleanup();
+        fs::remove_dir(home).unwrap();
     }
 }

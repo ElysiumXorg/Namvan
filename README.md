@@ -132,9 +132,11 @@ namvan agents uninstall
 
 The hook command is `namvan hook claude`, `namvan hook codex`, or `namvan hook pi`. It reads the official JSON payload, including `session_id`, prints nothing, and exits successfully even if namvan is not running. The pi extension does nothing unless `NAMVAN_SESSION` is set, and it ignores errors if namvan is down.
 
-Pi reports `working` while a run is in progress, `waiting` while an extension dialog is open, and `idle` when the run settles. A finished pi process is `done`.
+Pi reports `working` while a run is in progress, `waiting` while an extension dialog is open, and `idle` when the run settles. If pi is the session command, its exit marks the session `done`.
 
-If hooks or the extension are not installed, namvan still looks for a `claude`, `codex`, or `pi` process in the session, including pi started from a shell and pi installed through npm or as a standalone binary. It then uses recent terminal output plus a few permission phrases on the screen. A hook report wins over that fallback for 20 seconds.
+If you start pi from a shell after `cd`, Namvan saves the working directory with the conversation ID. Later directory changes in that shell do not move the saved conversation.
+
+If hooks or the extension are not installed, namvan still looks for a `claude`, `codex`, or `pi` process in the session, including pi started from a shell and pi installed through npm or as a standalone binary. It then uses recent terminal output plus a few permission phrases on the screen. Hook reports take precedence for 20 seconds. A pi dialog is the exception: it stays `waiting` until the next status report or exit, even if the screen is quiet.
 
 `namvan send` and `namvan msg send --input` submit a pi prompt with Enter. After a prompt is submitted, `namvan wait --until idle` waits for that turn to finish instead of returning the idle status from before the prompt.
 
