@@ -60,7 +60,7 @@ pub fn run(home: &Path) -> i32 {
         Ok(None) => lines.push("ok no saved state yet".into()),
         Err(e) => {
             failed += 1;
-            lines.push(format!("fail saved state ({:?}): preserve state.json and recovery.json, then restore a valid copy before restarting", e.kind()));
+            lines.push(format!("fail saved state ({:?}): preserve state.json, recovery.json and any state.tmp or recovery.tmp files, then restore a valid snapshot before restarting", e.kind()));
         }
     }
 

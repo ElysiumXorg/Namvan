@@ -33,7 +33,6 @@ struct SessionItem {
     parent: Option<String>,
     unread: bool,
     agent: Option<String>,
-    status_secs: u64,
     restored: bool,
 }
 
@@ -179,7 +178,9 @@ struct Ui {
     cols: u16,
     raw: RawMode,
     last_list: Instant,
-    last_clock: Instant,
+    // Age labels follow the list order but only affect the sidebar.
+    ages: Vec<String>,
+    ages_dirty: bool,
     dirty: bool,
     pending_in: Vec<u8>,
     pending_at: Instant,
@@ -238,8 +239,9 @@ impl Ui {
             rows: size.rows,
             cols: size.cols,
             raw,
-            last_list: Instant::now() - Duration::from_secs(1),
-            last_clock: Instant::now(),
+            last_list: Instant::now(),
+            ages: Vec::new(),
+            ages_dirty: false,
             dirty: true,
             pending_in: Vec::new(),
             pending_at: Instant::now(),
@@ -262,11 +264,12 @@ impl Ui {
             paste: None,
         };
         ui.load_prefs();
-        ui.refresh_sessions()?;
+        // Choose the saved layout before refresh opens any watches. Otherwise
+        // the first session gets a transient watch and a second resize.
         ui.load_layout()?;
-        ui.sync_panes()?;
+        ui.refresh_sessions()?;
         ui.offer_resume();
-        ui.draw()?;
+        ui.last_list = Instant::now();
         Ok(ui)
     }
 
@@ -282,17 +285,19 @@ impl Ui {
 
     fn event_loop(&mut self) -> io::Result<i32> {
         let stdin = io::stdin().as_raw_fd();
+        let mut pending_list = None;
         loop {
             if WINCH.swap(false, Ordering::SeqCst) {
                 self.on_resize()?;
             }
-            if self.last_list.elapsed() > Duration::from_millis(500) {
-                let _ = self.refresh_sessions();
+            // Keep at most one background list in flight. A synchronous UI
+            // command on this connection consumes any older list reply while
+            // waiting for its own ID, so it supersedes the pending refresh.
+            if self.last_list.elapsed() > Duration::from_millis(500)
+                && pending_list != Some(self.control.last_request_id())
+            {
+                pending_list = Some(self.control.send_request(proto::req(0, "list"))?);
                 self.last_list = Instant::now();
-            }
-            if self.last_clock.elapsed() > Duration::from_secs(1) {
-                self.dirty = true;
-                self.last_clock = Instant::now();
             }
             if !self.pending_in.is_empty() && self.pending_at.elapsed() > Duration::from_millis(40)
             {
@@ -301,9 +306,25 @@ impl Ui {
                     return Ok(0);
                 }
             }
-            if self.dirty {
-                self.draw()?;
+            if self.dirty || self.ages_dirty {
+                // Dialogs may overlap the sidebar. Otherwise an age tick need
+                // not erase and repaint every terminal cell behind it.
+                if self.dirty
+                    || self.mode != Mode::Live
+                    || self.menu.is_some()
+                    || self.prompt.is_some()
+                {
+                    self.draw()?;
+                } else {
+                    let mut out = b"\x1b[?25l".to_vec();
+                    self.draw_sidebar(&mut out, self.rows.max(8));
+                    self.draw_cursor(&mut out);
+                    let mut stdout = io::stdout();
+                    stdout.write_all(&out)?;
+                    stdout.flush()?;
+                }
                 self.dirty = false;
+                self.ages_dirty = false;
             }
 
             let mut fds = vec![
@@ -333,11 +354,45 @@ impl Ui {
                 }
                 return Err(err);
             }
+            // A closed control socket stays readable even with no panes.
+            if fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "daemon disconnected",
+                ));
+            }
+            if fds[1].revents & libc::POLLIN != 0 {
+                read_available_conn(&mut self.control)?;
+                while let Some(frame) =
+                    proto::pop_frame(&mut self.control.inbuf).map_err(io::Error::other)?
+                {
+                    if frame.kind != proto::KIND_RESP {
+                        continue;
+                    }
+                    let resp = frame.parse_json().map_err(io::Error::other)?;
+                    if pending_list.is_some()
+                        && resp.get("id").and_then(Value::as_i64) == pending_list
+                    {
+                        pending_list = None;
+                        self.apply_sessions(&resp)?;
+                    }
+                }
+            }
+            if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Ok(0);
+            }
             if fds[0].revents & libc::POLLIN != 0 {
                 let mut buf = [0u8; 256];
                 let n =
                     unsafe { libc::read(stdin, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                if n > 0 && self.handle_input(&buf[..n as usize])? {
+                if n < 0 {
+                    let err = sys::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if n == 0 || self.handle_input(&buf[..n as usize])? {
                     return Ok(0);
                 }
             }
@@ -1458,7 +1513,6 @@ impl Ui {
                 self.sidebar_collapsed = self.layout.collapsed || self.cols < 80;
             }
         }
-        self.ensure_layout();
         Ok(())
     }
 
@@ -1510,10 +1564,21 @@ impl Ui {
 
     fn refresh_sessions(&mut self) -> io::Result<()> {
         let resp = self.control.request(proto::req(0, "list"))?;
-        client::expect_ok(&resp).map_err(io::Error::other)?;
+        self.apply_sessions(&resp)
+    }
+
+    fn apply_sessions(&mut self, resp: &Value) -> io::Result<()> {
+        client::expect_ok(resp).map_err(io::Error::other)?;
         let mut sessions = Vec::new();
+        let mut ages = Vec::new();
         if let Some(items) = resp.get("sessions").and_then(Value::as_array) {
             for item in items {
+                let secs = item
+                    .get("status_secs")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                ages.push(format_age(secs as u64));
                 sessions.push(SessionItem {
                     private: item
                         .get("private")
@@ -1543,11 +1608,6 @@ impl Ui {
                         .get("agent")
                         .and_then(Value::as_str)
                         .map(|s| s.to_string()),
-                    status_secs: item
-                        .get("status_secs")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0) as u64,
                     restored: item
                         .get("restored")
                         .and_then(Value::as_bool)
@@ -1559,6 +1619,8 @@ impl Ui {
             .get("state_warning")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        self.ages_dirty |= self.sidebar_cols() > 0 && self.ages != ages;
+        self.ages = ages;
         self.dirty |= sessions != self.sessions || warning != self.state_warning;
         self.state_warning = warning;
         let current = self.sessions.get(self.selected).map(|s| s.name.clone());
@@ -1579,7 +1641,7 @@ impl Ui {
             .unwrap_or_default();
         let shown: Vec<String> = self.panes.iter().map(|pane| pane.session.clone()).collect();
         if wanted != shown {
-            let _ = self.sync_panes();
+            self.sync_panes()?;
         }
         Ok(())
     }
@@ -2261,7 +2323,7 @@ impl Ui {
                     } else {
                         let agent = session.agent.as_deref().unwrap_or("shell");
                         let status = self.status_word(session);
-                        let age = format_age(session.status_secs);
+                        let age = &self.ages[idx];
                         let left = format!("    {status} · {agent}");
                         write_styled(
                             out,
@@ -2280,7 +2342,7 @@ impl Ui {
                                 y,
                                 rect.x + inner_w - age_w,
                                 age_w,
-                                &age,
+                                age,
                                 self.theme.muted,
                                 bg,
                                 false,
@@ -3371,7 +3433,7 @@ fn read_available_conn(conn: &mut Conn) -> io::Result<()> {
                 conn.set_nonblocking(false)?;
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "daemon closed the watch connection",
+                    "daemon disconnected",
                 ));
             }
             Ok(n) => conn.inbuf.extend_from_slice(&tmp[..n]),

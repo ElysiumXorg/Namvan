@@ -14,6 +14,7 @@ use crate::sys;
 use crate::term::{self, Term};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -85,15 +86,43 @@ struct Waiter {
     deadline: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitFor {
+    Exit,
+    Status(Status),
+}
+
+impl WaitFor {
+    fn on_exit(self, id: i64, code: Option<i32>) -> Value {
+        let mut resp = proto::ok(id);
+        match self {
+            Self::Exit => resp.set(
+                "exit_code",
+                code.map_or(Value::Null, |n| json::n(i64::from(n))),
+            ),
+            Self::Status(Status::Done) => resp.set("status", json::s("done")),
+            Self::Status(_) => return proto::err(id, "session has exited"),
+        }
+        resp
+    }
+}
+
 struct StatusWaiter {
     fd: RawFd,
     req_id: i64,
-    want: Status,
+    want: WaitFor,
     deadline: Instant,
+}
+
+struct PendingInput {
+    job: pty::ForegroundJob,
+    bytes: Vec<u8>,
+    formatted: bool,
 }
 
 struct Session {
     name: String,
+    origin: String,
     pid: libc::pid_t,
     master: RawFd,
     parent: Option<String>,
@@ -107,6 +136,7 @@ struct Session {
     status_source: &'static str,
     agent: Option<&'static str>,
     agent_session: Option<String>,
+    private_conversation: Option<u64>,
     restored: bool,
     unread: bool,
     exit_code: Option<i32>,
@@ -115,7 +145,8 @@ struct Session {
     mailbox: VecDeque<Message>,
     mailbox_bytes: usize,
     pty_in: VecDeque<u8>,
-    pending_input: VecDeque<Vec<u8>>,
+    pending_input: VecDeque<PendingInput>,
+    cancelled_input: usize,
     attach_fd: Option<RawFd>,
     followers: Vec<RawFd>,
     watchers: Vec<RawFd>,
@@ -131,6 +162,37 @@ struct Session {
     last_hook: Option<Instant>,
     pi_dialog_job: Option<libc::pid_t>,
     last_submit: Option<Instant>,
+}
+
+impl Session {
+    fn cancel_input(&mut self) {
+        if !self.pending_input.is_empty() {
+            self.cancelled_input += self.pending_input.len();
+            self.pending_input.clear();
+            self.unread = true;
+        }
+    }
+
+    /// An agent kind, its ID and its directory belong to one conversation.
+    fn set_agent(&mut self, agent: Option<&'static str>) -> bool {
+        if self.agent == agent {
+            return false;
+        }
+        self.cancel_input();
+        self.agent = agent;
+        self.agent_session = None;
+        self.private_conversation = None;
+        self.last_submit = None;
+        self.cwd = if self.private || agent.is_none() {
+            None
+        } else {
+            live_cwd(self.pid)
+        };
+        self.screen_prompt = None;
+        self.last_hook = None;
+        self.pi_dialog_job = None;
+        !self.private
+    }
 }
 
 struct Client {
@@ -175,6 +237,7 @@ pub fn run_foreground(home: &Path) -> io::Result<()> {
     let saved = persist::load_state(home)?;
     let mut daemon = Daemon::bind(home)?;
     if let Some(saved) = saved {
+        persist::cleanup_temps(home)?;
         daemon.recovered = saved.recovered;
         daemon.restore_state(&saved.data);
         // Migrate legacy arguments and remove screens when saving is off.
@@ -288,7 +351,7 @@ impl Daemon {
             }
             for w in &session.status_waiters {
                 timeout = timeout.min(w.deadline.saturating_duration_since(now));
-                if w.want == Status::Idle && session.status == Status::Idle {
+                if w.want == WaitFor::Status(Status::Idle) && session.status == Status::Idle {
                     if let Some(at) = session.last_submit {
                         let ready_at = at + Duration::from_millis(SUBMIT_IDLE_GRACE_MS);
                         if ready_at > now {
@@ -609,8 +672,39 @@ impl Daemon {
         }
     }
 
-    fn handle_request(&mut self, fd: RawFd, req: Value) {
+    // Resolve inherited references only for implicit actions. Explicit names
+    // still address today's owner of the name, including after a rename.
+    fn resolve_origin(&self, req: &mut Value) -> Result<(), &'static str> {
+        let field = match req.get("op").and_then(Value::as_str) {
+            Some("start") => "parent",
+            Some("info") => "name",
+            Some("msg_send") => "from",
+            Some("msg_recv" | "status") => "session",
+            _ => return Ok(()),
+        };
+        let Some(reference @ Value::Object(_)) = req.get(field) else {
+            return Ok(());
+        };
+        let session = reference
+            .get("origin")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                self.sessions
+                    .values()
+                    .find(|s| s.run == RunState::Running && s.origin == id)
+            })
+            .ok_or("origin session is no longer active")?;
+        req.set(field, json::s(&session.name));
+        Ok(())
+    }
+
+    fn handle_request(&mut self, fd: RawFd, mut req: Value) {
         let id = req.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if let Err(e) = self.resolve_origin(&mut req) {
+            self.reply(fd, proto::err(id, e));
+            return;
+        }
         let op = req.get("op").and_then(Value::as_str).unwrap_or("");
         if self
             .clients
@@ -646,7 +740,7 @@ impl Daemon {
             "msg_recv" => self.op_msg_recv(fd, id, &req),
             "status" => self.op_status(fd, id, &req),
             "seen" => self.op_seen(fd, id, &req),
-            "wait_status" => self.op_wait_status(fd, id, &req),
+            "wait_status" | "wait_exit" => self.op_wait(fd, id, &req),
             "subscribe" => {
                 if let Some(c) = self.clients.get_mut(&fd) {
                     c.subscribed = true;
@@ -771,11 +865,20 @@ impl Daemon {
             .and_then(Value::as_i64)
             .unwrap_or(24)
             .clamp(1, 200) as u16;
+        // Per launch, not per name or PID. A detached hook may outlive even
+        // the daemon that launched it. Never persist or list this identifier.
+        let mut nonce = [0u8; 16];
+        if let Err(e) = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut nonce)) {
+            self.reply(fd, proto::err(id, &format!("session identity: {e}")));
+            return;
+        }
+        let origin = format!("{:032x}", u128::from_ne_bytes(nonce));
         let sock = self.sock.display().to_string();
         let home = self.home.display().to_string();
         let env = vec![
             ("NAMVAN".into(), "1".into()),
             ("NAMVAN_SESSION".into(), name.clone()),
+            ("NAMVAN_SESSION_ID".into(), origin.clone()),
             ("NAMVAN_PARENT".into(), parent.clone().unwrap_or_default()),
             ("NAMVAN_SOCK".into(), sock),
             ("NAMVAN_HOME".into(), home),
@@ -798,6 +901,7 @@ impl Daemon {
         let saved = self.sessions.get(&name);
         let session = Session {
             name: name.clone(),
+            origin,
             pid: spawned.pid,
             master: spawned.master,
             parent: parent
@@ -813,6 +917,7 @@ impl Daemon {
             status_source: "start",
             agent: direct_agent.map(detect::AgentKind::as_str),
             agent_session: saved.and_then(|s| s.agent_session.clone()),
+            private_conversation: None,
             restored: false,
             unread: false,
             exit_code: None,
@@ -822,6 +927,7 @@ impl Daemon {
             mailbox_bytes: 0,
             pty_in: VecDeque::new(),
             pending_input: VecDeque::new(),
+            cancelled_input: 0,
             attach_fd: None,
             followers: Vec::new(),
             watchers: Vec::new(),
@@ -1134,12 +1240,41 @@ impl Daemon {
             }
         }
         self.remove_session(&name);
+        self.persist_removal(fd, id, proto::ok(id));
+    }
+
+    fn persist_removal(&mut self, fd: RawFd, id: i64, resp: Value) {
         self.persist_now();
-        self.reply(fd, proto::ok(id));
+        if let Some(error) = &self.save_error {
+            self.reply(
+                fd,
+                proto::err(id, &format!("removed in memory; {error}; retrying")),
+            );
+        } else {
+            self.reply(fd, resp);
+        }
     }
 
     fn remove_session(&mut self, name: &str) {
         self.sessions.remove(name);
+        // A name can be reused immediately. Detaching a child must not change
+        // the privacy it inherited when it was launched.
+        for child in self.sessions.values_mut() {
+            if child.parent.as_deref() == Some(name) {
+                child.parent = None;
+            }
+        }
+        for client in self.clients.values_mut() {
+            for target in [
+                &mut client.attached,
+                &mut client.following,
+                &mut client.watching,
+            ] {
+                if target.as_deref() == Some(name) {
+                    *target = None;
+                }
+            }
+        }
         if !self.layout.is_null() {
             layout::prune_layout(&mut self.layout, name);
         }
@@ -1154,15 +1289,16 @@ impl Daemon {
             .filter(|s| s.run == RunState::Exited && s.agent.is_none() && s.agent_session.is_none())
             .map(|s| s.name.clone())
             .collect();
-        if !gone.is_empty() {
-            for name in &gone {
-                self.remove_session(name);
-            }
-            self.persist_now();
+        for name in &gone {
+            self.remove_session(name);
         }
         let mut resp = proto::ok(id);
         resp.set("removed", json::n(gone.len() as i64));
-        self.reply(fd, resp);
+        if gone.is_empty() && self.save_error.is_none() {
+            self.reply(fd, resp);
+        } else {
+            self.persist_removal(fd, id, resp);
+        }
     }
 
     fn op_watch(&mut self, fd: RawFd, id: i64, req: &Value) {
@@ -1390,8 +1526,19 @@ impl Daemon {
                     self.reply(fd, proto::err(id, "safe input queue full"));
                     return;
                 }
-                // Format once at delivery, after the terminal has become ready.
-                s.pending_input.push_back(bytes);
+                if s.status == Status::Done {
+                    self.reply(fd, proto::err(id, "input recipient has finished"));
+                    return;
+                }
+                let Some(job) = pty::foreground_job(s.master) else {
+                    self.reply(fd, proto::err(id, "cannot identify foreground job"));
+                    return;
+                };
+                s.pending_input.push_back(PendingInput {
+                    job,
+                    bytes,
+                    formatted: false,
+                });
             } else {
                 let bytes = self.submit_bytes(&to, bytes);
                 if !self.queue_pty_in(&to, &bytes) {
@@ -1436,9 +1583,13 @@ impl Daemon {
             self.reply(fd, resp);
             return;
         }
-        if wait_ms == 0 {
+        let exited = self.sessions[&session].run == RunState::Exited;
+        if wait_ms == 0 || exited {
             let mut resp = proto::ok(id);
             resp.set("message", Value::Null);
+            if exited {
+                resp.set("eof", json::b(true));
+            }
             self.reply(fd, resp);
             return;
         }
@@ -1467,10 +1618,6 @@ impl Daemon {
             );
             return;
         };
-        let Some(s) = self.sessions.get_mut(session) else {
-            self.reply(fd, proto::err(id, "session not found"));
-            return;
-        };
         let source = req
             .get("source")
             .and_then(Value::as_str)
@@ -1480,55 +1627,64 @@ impl Daemon {
             "fallback" => "fallback",
             _ => "manual",
         };
+        let conversation = req
+            .get("agent_session")
+            .and_then(Value::as_str)
+            .filter(|id| persist::safe_session_id(id));
+        // Keep only an equality tag for live private conversations. Neither
+        // the tag nor the map's per-daemon hash seed goes into saved state.
+        let tag = conversation.map(|id| self.sessions.hasher().hash_one(id));
+        let Some(s) = self.sessions.get_mut(session) else {
+            self.reply(fd, proto::err(id, "session not found"));
+            return;
+        };
         if source == "hook" {
+            if s.run != RunState::Running {
+                self.reply(fd, proto::ok(id));
+                return;
+            }
             let agent = match req.get("agent").and_then(Value::as_str) {
                 Some("claude") => Some("claude"),
                 Some("codex") => Some("codex"),
                 Some("pi") => Some("pi"),
                 _ => None,
             };
-            if agent == Some("codex") {
-                // setsid() makes the spawned PID the PTY session leader. A
-                // stale name from a detached server is not evidence of origin.
-                if s.run != RunState::Running
-                    || req.get("hook_sid").and_then(Value::as_i64) != Some(i64::from(s.pid))
-                {
-                    self.reply(fd, proto::ok(id));
-                    return;
+            // setsid() makes the spawned PID the PTY session leader. A shared
+            // server can inherit even a valid origin from another terminal.
+            if agent == Some("codex")
+                && req.get("hook_sid").and_then(Value::as_i64) != Some(i64::from(s.pid))
+            {
+                self.reply(fd, proto::ok(id));
+                return;
+            }
+            let initial = req.get("initial").and_then(Value::as_bool) == Some(true);
+            if let Some(agent) = agent {
+                self.state_dirty |= s.set_agent(Some(agent));
+                let changed = if s.private {
+                    tag != s.private_conversation
+                } else {
+                    conversation != s.agent_session.as_deref()
+                };
+                if initial || (conversation.is_some() && changed) {
+                    s.cancel_input();
+                    if s.private {
+                        s.private_conversation = tag;
+                    } else if changed || conversation.is_none() {
+                        let reported = req.get("cwd").and_then(Value::as_str).filter(|cwd| {
+                            agent == "codex" && Path::new(cwd).is_absolute() && !cwd.contains('\0')
+                        });
+                        s.agent_session = conversation.map(str::to_owned);
+                        s.cwd = reported.map(str::to_owned).or_else(|| live_cwd(s.pid));
+                        self.state_dirty = true;
+                    }
                 }
-                // Codex starts its session lazily, after the first Enter. This
-                // notification must not release idle waiters for that turn.
-                if req.get("initial").and_then(Value::as_bool) == Some(true)
-                    && s.last_submit.is_some()
-                {
+            }
+            if agent == Some("codex") {
+                // A lazy SessionStart after Enter must not release idle waiters.
+                if initial && s.last_submit.is_some() {
                     state = Status::Working;
                 } else if matches!(state, Status::Idle | Status::Done) {
                     s.last_submit = None;
-                }
-            }
-            if let Some(agent) = agent {
-                self.state_dirty |= !s.private && s.agent != Some(agent);
-                s.agent = Some(agent);
-            }
-            if let Some(id) = req.get("agent_session").and_then(Value::as_str) {
-                if !s.private
-                    && persist::safe_session_id(id)
-                    && s.agent_session.as_deref() != Some(id)
-                {
-                    // Bind the directory to the conversation, not to wherever
-                    // the shell happens to be at the next checkpoint.
-                    if matches!(agent, Some("pi" | "codex")) {
-                        let reported = req.get("cwd").and_then(Value::as_str).filter(|cwd| {
-                            agent == Some("codex")
-                                && Path::new(cwd).is_absolute()
-                                && !cwd.contains('\0')
-                        });
-                        if let Some(cwd) = reported.map(str::to_owned).or_else(|| live_cwd(s.pid)) {
-                            s.cwd = Some(cwd);
-                        }
-                    }
-                    s.agent_session = Some(id.to_string());
-                    self.state_dirty = true;
                 }
             }
         }
@@ -1550,20 +1706,20 @@ impl Daemon {
         }
     }
 
-    fn op_wait_status(&mut self, fd: RawFd, id: i64, req: &Value) {
-        let Some(name) = req
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string())
-        else {
+    fn op_wait(&mut self, fd: RawFd, id: i64, req: &Value) {
+        let Some(name) = req.get("name").and_then(Value::as_str) else {
             self.reply(fd, proto::err(id, "name is required"));
             return;
         };
-        let Some(want) = req
+        let want = if req.get("op").and_then(Value::as_str) == Some("wait_exit") {
+            WaitFor::Exit
+        } else if let Some(status) = req
             .get("status")
             .and_then(Value::as_str)
             .and_then(Status::parse)
-        else {
+        {
+            WaitFor::Status(status)
+        } else {
             self.reply(
                 fd,
                 proto::err(id, "status must be working, waiting, idle, or done"),
@@ -1575,21 +1731,32 @@ impl Daemon {
             .and_then(Value::as_i64)
             .unwrap_or(30_000)
             .max(0) as u64;
-        let Some(session) = self.sessions.get(&name) else {
+        let Some(session) = self.sessions.get(name) else {
             self.reply(fd, proto::err(id, "session not found"));
             return;
         };
-        if session.status == want && (want != Status::Idle || self.idle_settled(&name)) {
+        if session.run == RunState::Exited {
+            self.reply(fd, want.on_exit(id, session.exit_code));
+            return;
+        }
+        if want == WaitFor::Status(session.status)
+            && (session.status != Status::Idle || self.idle_settled(name))
+        {
             let mut resp = proto::ok(id);
-            resp.set("status", json::s(want.as_str()));
+            resp.set("status", json::s(session.status.as_str()));
             self.reply(fd, resp);
             return;
         }
         if timeout_ms == 0 {
-            self.reply(fd, proto::err(id, "status not reached"));
+            let error = if want == WaitFor::Exit {
+                "wait timed out"
+            } else {
+                "status not reached"
+            };
+            self.reply(fd, proto::err(id, error));
             return;
         }
-        if let Some(s) = self.sessions.get_mut(&name) {
+        if let Some(s) = self.sessions.get_mut(name) {
             s.status_waiters.push(StatusWaiter {
                 fd,
                 req_id: id,
@@ -1616,6 +1783,9 @@ impl Daemon {
                 }
                 s.status = state;
                 s.status_changed = Instant::now();
+            }
+            if state == Status::Done {
+                s.cancel_input();
             }
             s.status_source = source;
             s.pi_dialog_job = None;
@@ -1652,7 +1822,7 @@ impl Daemon {
             let mut ready = Vec::new();
             let mut keep = Vec::new();
             for waiter in s.status_waiters.drain(..) {
-                if waiter.want == state {
+                if waiter.want == WaitFor::Status(state) {
                     ready.push(waiter);
                 } else {
                     keep.push(waiter);
@@ -1691,6 +1861,7 @@ impl Daemon {
             // Wait for the next report or process exit, not a screen keyword.
             if s.agent == Some("pi") && s.status_source == "hook" && s.status == Status::Waiting {
                 if probe_idle && s.pi_dialog_job.is_some_and(pty::group_exited) {
+                    s.cancel_input();
                     updates.push((s.name.clone(), Status::Idle));
                 }
                 continue;
@@ -1706,7 +1877,7 @@ impl Daemon {
                 || hook_expired
                 || s.last_output > previous
                 || s.last_user_input.is_some_and(|at| at > previous)
-                || !s.status_waiters.is_empty()
+                || s.status_waiters.iter().any(|w| w.want != WaitFor::Exit)
                 || !s.pending_input.is_empty()
                 || (s.agent.is_some() && previous < idle_at && now >= idle_at);
             if s.direct_agent.is_none() && !needs_probe {
@@ -1716,8 +1887,7 @@ impl Daemon {
                 // A shell can outlive a Codex child without a SessionEnd hook.
                 if s.agent == Some("codex") && s.status_source != "manual" {
                     if s.agent_session.is_none() {
-                        s.agent = None;
-                        self.state_dirty |= !s.private;
+                        self.state_dirty |= s.set_agent(None);
                     }
                     if matches!(s.status, Status::Working | Status::Waiting) {
                         updates.push((s.name.clone(), Status::Idle));
@@ -1725,8 +1895,7 @@ impl Daemon {
                 }
                 continue;
             };
-            self.state_dirty |= !s.private && s.agent != Some(agent.as_str());
-            s.agent = Some(agent.as_str());
+            self.state_dirty |= s.set_agent(Some(agent.as_str()));
             let needs_user = *s
                 .screen_prompt
                 .get_or_insert_with(|| detect::screen_needs_user(agent, &s.term.plain_text()));
@@ -1759,22 +1928,49 @@ impl Daemon {
                     .last_user_input
                     .map(|at| now.duration_since(at) >= Duration::from_millis(SAFE_INPUT_QUIET_MS))
                     .unwrap_or(true);
-                let agent_ready = s.agent.is_none()
-                    || matches!(s.status, Status::Waiting | Status::Idle | Status::Done);
-                quiet && agent_ready && s.run == RunState::Running
+                let agent_ready =
+                    s.agent.is_none() || matches!(s.status, Status::Waiting | Status::Idle);
+                quiet && agent_ready && s.run == RunState::Running && s.pty_in.is_empty()
             };
             if !ready {
                 continue;
             }
-            let bytes = self
+            self.detect_for_input(&name);
+            let Some(mut input) = self
                 .sessions
                 .get_mut(&name)
-                .and_then(|s| s.pending_input.pop_front());
-            if let Some(bytes) = bytes {
-                let bytes = self.submit_bytes(&name, bytes);
-                if self.queue_pty_in(&name, &bytes) {
-                    self.note_submit(&name, &bytes);
-                }
+                .and_then(|s| s.pending_input.pop_front())
+            else {
+                continue;
+            };
+            if !input.formatted {
+                input.bytes = self.submit_bytes(&name, input.bytes);
+                input.formatted = true;
+            }
+            // Do not move delayed bytes into the unbound raw PTY buffer. Even
+            // a short write or EAGAIN must recheck the recipient on retry.
+            let s = self.sessions.get_mut(&name).unwrap();
+            if pty::foreground_job(s.master).as_ref() != Some(&input.job) {
+                s.cancelled_input += 1;
+                s.unread = true;
+                continue;
+            }
+            let n =
+                unsafe { libc::write(s.master, input.bytes.as_ptr().cast(), input.bytes.len()) };
+            if n == input.bytes.len() as isize {
+                self.note_submit(&name, &input.bytes);
+            } else if n > 0
+                || (n < 0
+                    && matches!(
+                        sys::last_os_error().kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ))
+            {
+                input.bytes.drain(..n.max(0) as usize);
+                s.pending_input.push_front(input);
+            } else {
+                s.cancelled_input += 1;
+                s.unread = true;
             }
         }
     }
@@ -2016,7 +2212,7 @@ impl Daemon {
             let name = self
                 .sessions
                 .iter()
-                .find(|(_, s)| s.pid == pid)
+                .find(|(_, s)| s.run == RunState::Running && s.pid == pid)
                 .map(|(n, _)| n.clone());
             if let Some(name) = name {
                 self.mark_exited(&name, code);
@@ -2025,7 +2221,7 @@ impl Daemon {
     }
 
     fn mark_exited(&mut self, name: &str, code: i32) {
-        let (parent, attach, followers, waiters) = {
+        let (parent, attach, followers, waiters, status_waiters) = {
             let Some(s) = self.sessions.get_mut(name) else {
                 return;
             };
@@ -2033,6 +2229,8 @@ impl Daemon {
                 return;
             }
             s.run = RunState::Exited;
+            s.cancel_input();
+            s.private_conversation = None;
             s.status = Status::Done;
             s.status_source = "exit";
             s.unread = true;
@@ -2047,6 +2245,7 @@ impl Daemon {
                 s.attach_fd,
                 s.followers.clone(),
                 std::mem::take(&mut s.waiters),
+                std::mem::take(&mut s.status_waiters),
             )
         };
         // Best-effort drain.
@@ -2073,7 +2272,9 @@ impl Daemon {
             resp.set("eof", json::b(true));
             self.reply(w.fd, resp);
         }
-        self.wake_status_waiters(name, Status::Done);
+        for w in status_waiters {
+            self.reply(w.fd, w.want.on_exit(w.req_id, Some(code)));
+        }
         self.state_dirty = true;
         self.persist_now();
         if let Some(parent) = parent {
@@ -2132,7 +2333,12 @@ impl Daemon {
                 expired
             };
             for w in expired_status {
-                self.reply(w.fd, proto::err(w.req_id, "status wait timed out"));
+                let error = if w.want == WaitFor::Exit {
+                    "wait timed out"
+                } else {
+                    "status wait timed out"
+                };
+                self.reply(w.fd, proto::err(w.req_id, error));
             }
             self.wake_status_waiters(&name, Status::Idle);
         }
@@ -2222,6 +2428,7 @@ impl Daemon {
         }
         for s in self.sessions.values_mut() {
             s.waiters.retain(|w| w.fd != fd);
+            s.status_waiters.retain(|w| w.fd != fd);
             s.followers.retain(|f| *f != fd);
             s.watchers.retain(|w| *w != fd);
         }
@@ -2356,9 +2563,7 @@ impl Daemon {
             }
             self.state_dirty |= self.save_screen && s.last_output > self.last_persist;
             // A saved conversation must not follow later shell directory changes.
-            if s.agent.is_none()
-                || (matches!(s.agent, Some("pi" | "codex")) && s.agent_session.is_some())
-            {
+            if s.agent.is_none() || s.agent_session.is_some() {
                 continue;
             }
             if let Some(cwd) = live_cwd(s.pid) {
@@ -2426,7 +2631,7 @@ impl Daemon {
         // Retry a failed save on the next checkpoint, not on every poll event.
         let error = persist::save_state(&self.home, root, metadata)
             .err()
-            .map(|e| format!("session state not saved: {e}"));
+            .map(|e| format!("session state not saved in full: {e}"));
         if error != self.save_error {
             if let Some(warning) = &error {
                 eprintln!("namvan: {warning}");
@@ -2502,6 +2707,7 @@ impl Daemon {
             }
             let session = Session {
                 name: name.to_string(),
+                origin: String::new(),
                 pid: 0,
                 master: -1,
                 parent,
@@ -2515,6 +2721,7 @@ impl Daemon {
                 status_source: "restore",
                 agent,
                 agent_session,
+                private_conversation: None,
                 restored: true,
                 unread: false,
                 exit_code: None,
@@ -2524,6 +2731,7 @@ impl Daemon {
                 mailbox_bytes: 0,
                 pty_in: VecDeque::new(),
                 pending_input: VecDeque::new(),
+                cancelled_input: 0,
                 attach_fd: None,
                 followers: Vec::new(),
                 watchers: Vec::new(),
@@ -2673,6 +2881,7 @@ fn session_json(s: &Session) -> Value {
     v.set("cols", json::n(s.cols as i64));
     v.set("rows", json::n(s.rows as i64));
     v.set("has_agent_session", json::b(s.agent_session.is_some()));
+    v.set("cancelled_input", json::n(s.cancelled_input as i64));
     v.set("restored", json::b(s.restored));
     v.set("mailbox", json::n(s.mailbox.len() as i64));
     v.set("unread", json::b(s.unread));
@@ -2720,8 +2929,8 @@ impl Daemon {
     fn detect_for_input(&mut self, name: &str) {
         if let Some(s) = self.sessions.get_mut(name) {
             if s.agent.is_none() {
-                s.agent = self.scan.find(s.pid).map(detect::AgentKind::as_str);
-                self.state_dirty |= !s.private && s.agent.is_some();
+                let agent = self.scan.find(s.pid).map(detect::AgentKind::as_str);
+                self.state_dirty |= s.set_agent(agent);
             }
         }
     }
@@ -2804,6 +3013,45 @@ impl Drop for Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_forgets_waits_before_the_client_fd_can_be_reused() {
+        let home = std::env::temp_dir().join(format!("namvan-wait-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let mut daemon = Daemon::bind(&home).unwrap();
+        daemon.restore_state(&json::parse(r#"{"sessions":[{"name":"job"}]}"#).unwrap());
+        daemon.sessions.get_mut("job").unwrap().run = RunState::Running;
+        let req = json::parse(r#"{"op":"wait_status","name":"job","status":"idle"}"#).unwrap();
+        daemon.handle_request(7, req.clone());
+        daemon.handle_request(8, req);
+        daemon.close_client(7);
+        let waiters = &daemon.sessions["job"].status_waiters;
+        assert_eq!(waiters.len(), 1);
+        assert_eq!(waiters[0].fd, 8);
+        daemon.cleanup();
+        fs::remove_dir(home).unwrap();
+    }
+
+    #[test]
+    fn fallback_agent_switch_discards_the_previous_conversation() {
+        let home = std::env::temp_dir().join(format!("namvan-switch-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let mut daemon = Daemon::bind(&home).unwrap();
+        let saved = r#"{"sessions":[{"name":"shell","agent":"pi",
+                       "agent_session":"previous","cwd":"old-directory"}]}"#;
+        daemon.restore_state(&json::parse(saved).unwrap());
+        let s = daemon.sessions.get_mut("shell").unwrap();
+        s.run = RunState::Running;
+        s.direct_agent = Some(detect::AgentKind::Codex);
+        daemon.last_scan = Instant::now() - Duration::from_secs(1);
+        daemon.refresh_agent_status();
+        let s = &daemon.sessions["shell"];
+        assert_eq!(s.agent, Some("codex"));
+        assert!(s.agent_session.is_none() && s.cwd.is_none());
+        assert!(daemon.state_dirty);
+        daemon.cleanup();
+        fs::remove_dir(home).unwrap();
+    }
 
     #[test]
     fn pi_dialog_outlives_hook_timeout_but_other_reports_expire() {

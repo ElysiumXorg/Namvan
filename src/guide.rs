@@ -18,7 +18,7 @@ namvan whoami
 namvan list
 ```
 
-`NAMVAN_SESSION` is your session name. `NAMVAN_PARENT` is the session that started you, if any.
+Use `namvan whoami` for current names. `NAMVAN_SESSION` and `NAMVAN_PARENT` are launch-time names and can be reused after a rename.
 
 ## Start a helper
 
@@ -46,7 +46,8 @@ Send text into another session only when that agent is waiting or idle:
 namvan msg send helper --input --safe -- please continue
 ```
 
-`--safe` waits until the user has stopped typing. Do not use `--force` unless the
+`--safe` queues input until the user has stopped typing. A recipient change can
+cancel delivery; check `namvan info helper`. Do not use `--force` unless the
 user asked you to interrupt.
 
 Wait for a helper to need attention or finish a turn:

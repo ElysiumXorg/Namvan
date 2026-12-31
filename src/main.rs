@@ -81,7 +81,7 @@ fn main() {
         "stop" => cmd_stop(&home, rest),
         "close" | "prune" => cmd_close(&home, cmd, rest),
         "wait" => cmd_wait(&home, rest),
-        "whoami" => cmd_whoami(),
+        "whoami" => cmd_whoami(&home),
         "status" => cmd_status(&home, rest),
         "msg" => cmd_msg(&home, rest),
         "hook" => cmd_hook(&home, rest),
@@ -155,8 +155,9 @@ Inside a session (NAMVAN_SESSION is set):
 
 Environment:
   NAMVAN_HOME                 Runtime directory (default: ~/.namvan)
-  NAMVAN_SESSION              Current session name, set inside a session
-  NAMVAN_PARENT               Parent session name, if any
+  NAMVAN_SESSION              Session name at launch (see whoami for current names)
+  NAMVAN_SESSION_ID           Live session identity, unchanged by rename
+  NAMVAN_PARENT               Parent session name at launch, if any
   NAMVAN_SOCK                 Daemon socket path
   NAMVAN_SCROLLBACK_BYTES     Raw output kept per session (default 524288)
   NAMVAN_SCROLLBACK_LINES     Terminal history lines (default 2000)
@@ -246,7 +247,7 @@ fn with_conn(home: &Path) -> Result<Conn, i32> {
 
 fn cmd_start(home: &Path, args: &[String]) -> i32 {
     let mut name: Option<String> = None;
-    let mut parent: Option<String> = client::current_session();
+    let mut parent = client::current_session();
     let mut private = false;
     let mut cwd: Option<String> = env::current_dir().ok().map(|p| p.display().to_string());
     let mut cols: i64 = 80;
@@ -265,7 +266,7 @@ fn cmd_start(home: &Path, args: &[String]) -> i32 {
             }
             "--parent" => {
                 i += 1;
-                parent = args.get(i).cloned();
+                parent = args.get(i).cloned().map(Value::String);
             }
             "--no-parent" => parent = None,
             "--private" => private = true,
@@ -306,7 +307,7 @@ fn cmd_start(home: &Path, args: &[String]) -> i32 {
         req.set("name", json::s(&n));
     }
     if let Some(p) = parent {
-        req.set("parent", json::s(&p));
+        req.set("parent", p);
     }
     if let Some(d) = cwd {
         req.set("cwd", json::s(&d));
@@ -401,9 +402,18 @@ fn print_session_row(s: &Value) {
                 .join(" ")
         })
         .unwrap_or_default();
+    let cancelled = s
+        .get("cancelled_input")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let notice = if cancelled > 0 {
+        format!(" [cancelled input: {cancelled}]")
+    } else {
+        String::new()
+    };
     println!(
-        "{:<16} {:<8} {:<8} {:<8} {:<6} {:<12} {}",
-        name, pid, state, status, exit, parent, cmd
+        "{:<16} {:<8} {:<8} {:<8} {:<6} {:<12} {}{}",
+        name, pid, state, status, exit, parent, cmd, notice
     );
 }
 
@@ -877,81 +887,74 @@ fn cmd_wait(home: &Path, args: &[String]) -> i32 {
         }
         i += 1;
     }
-    if let Some(status) = until {
-        let mut conn = match with_conn(home) {
-            Ok(c) => c,
-            Err(c) => return c,
-        };
-        let _ = conn.set_timeout(Some(std::time::Duration::from_millis(
-            timeout_ms.saturating_add(2000),
-        )));
-        let mut req = proto::req(0, "wait_status");
-        req.set("name", json::s(&name));
-        req.set("status", json::s(&status));
-        req.set("timeout_ms", json::n(timeout_ms as i64));
-        return match conn.request(req) {
-            Ok(resp) => {
-                if let Err(e) = client::expect_ok(&resp) {
-                    eprintln!("namvan: {e}");
-                    return 1;
-                }
-                println!("{status}");
-                0
-            }
-            Err(e) => {
-                eprintln!("namvan: {e}");
-                1
-            }
-        };
+    // Register once on the original session, even if it is later renamed.
+    let mut conn = match with_conn(home) {
+        Ok(c) => c,
+        Err(c) => return c,
+    };
+    let _ = conn.set_timeout(Some(std::time::Duration::from_millis(
+        timeout_ms.saturating_add(2000),
+    )));
+    let mut req = proto::req(
+        0,
+        if until.is_some() {
+            "wait_status"
+        } else {
+            "wait_exit"
+        },
+    );
+    req.set("name", json::s(&name));
+    req.set("timeout_ms", json::n(timeout_ms as i64));
+    if let Some(status) = &until {
+        req.set("status", json::s(status));
     }
-    let start = std::time::Instant::now();
-    loop {
-        let mut conn = match with_conn(home) {
-            Ok(c) => c,
-            Err(c) => return c,
-        };
-        let mut req = proto::req(0, "info");
-        req.set("name", json::s(&name));
-        match conn.request(req) {
-            Ok(resp) => {
-                if let Err(e) = client::expect_ok(&resp) {
-                    eprintln!("namvan: {e}");
-                    return 1;
-                }
-                if let Some(s) = resp.get("session") {
-                    if s.get("state").and_then(Value::as_str) == Some("exited") {
-                        let code = s.get("exit_code").and_then(Value::as_i64).unwrap_or(1);
-                        println!("{code}");
-                        return 0;
-                    }
-                }
-            }
-            Err(e) => {
+    match conn.request(req) {
+        Ok(resp) => {
+            if let Err(e) = client::expect_ok(&resp) {
                 eprintln!("namvan: {e}");
                 return 1;
             }
-        }
-        if start.elapsed().as_millis() as u64 >= timeout_ms {
-            eprintln!("namvan: wait timed out");
-            return 1;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-
-fn cmd_whoami() -> i32 {
-    match client::current_session() {
-        Some(name) => {
-            let parent = client::current_parent().unwrap_or_else(|| "-".into());
-            let sock = env::var("NAMVAN_SOCK").unwrap_or_else(|_| "-".into());
-            println!("session={name} parent={parent} sock={sock}");
+            if let Some(status) = until {
+                println!("{status}");
+            } else {
+                let code = resp.get("exit_code").and_then(Value::as_i64).unwrap_or(1);
+                println!("{code}");
+            }
             0
         }
-        None => {
-            eprintln!("namvan: not inside a session");
+        Err(e) => {
+            eprintln!("namvan: {e}");
             1
         }
     }
+}
+
+fn cmd_whoami(home: &Path) -> i32 {
+    let Some(session) = client::current_session() else {
+        eprintln!("namvan: not inside a session");
+        return 1;
+    };
+    let mut req = proto::req(0, "info");
+    req.set("name", session);
+    let resp = Conn::connect(home)
+        .and_then(|mut c| c.request(req))
+        .unwrap_or_else(|e| fail(&e.to_string()));
+    if let Err(e) = client::expect_ok(&resp) {
+        fail(&e);
+    }
+    let info = resp.get("session");
+    let field = |key: &str| {
+        info.and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+    };
+    println!(
+        "session={} parent={} sock={}",
+        field("name"),
+        field("parent"),
+        paths::socket_path(home).display()
+    );
+    0
 }
 
 fn cmd_status(home: &Path, args: &[String]) -> i32 {
@@ -971,7 +974,7 @@ fn cmd_status(home: &Path, args: &[String]) -> i32 {
         Err(c) => return c,
     };
     let mut req = proto::req(0, "status");
-    req.set("session", json::s(&session));
+    req.set("session", session);
     req.set("state", json::s(&args[0]));
     match conn.request(req) {
         Ok(resp) => {
@@ -1009,7 +1012,7 @@ fn cmd_msg_send(home: &Path, args: &[String]) -> i32 {
         return 2;
     }
     let to = args[0].clone();
-    let mut from = client::current_session().unwrap_or_else(|| "cli".into());
+    let mut from = client::current_session().unwrap_or_else(|| json::s("cli"));
     let mut input = false;
     let mut safe = false;
     let mut force = false;
@@ -1020,7 +1023,7 @@ fn cmd_msg_send(home: &Path, args: &[String]) -> i32 {
             "--from" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    from = v.clone();
+                    from = json::s(v);
                 }
             }
             "--input" => input = true,
@@ -1046,7 +1049,7 @@ fn cmd_msg_send(home: &Path, args: &[String]) -> i32 {
         Err(c) => return c,
     };
     let mut req = proto::req(0, "msg_send");
-    req.set("from", json::s(&from));
+    req.set("from", from);
     req.set("to", json::s(&to));
     req.set("body", json::s(&text.join(" ")));
     req.set("deliver", json::s(if input { "input" } else { "mailbox" }));
@@ -1077,7 +1080,7 @@ fn cmd_msg_recv(home: &Path, args: &[String]) -> i32 {
         match args[i].as_str() {
             "--session" => {
                 i += 1;
-                session = args.get(i).cloned();
+                session = args.get(i).cloned().map(Value::String);
             }
             "--wait" => wait = true,
             "--timeout" => {
@@ -1108,7 +1111,7 @@ fn cmd_msg_recv(home: &Path, args: &[String]) -> i32 {
         )));
     }
     let mut req = proto::req(0, "msg_recv");
-    req.set("session", json::s(&session));
+    req.set("session", session);
     req.set("wait_ms", json::n(if wait { timeout_ms } else { 0 }));
     match conn.request(req) {
         Ok(resp) => {
@@ -1164,9 +1167,15 @@ fn cmd_hook(home: &Path, args: &[String]) -> i32 {
         Err(_) => return 0,
     };
     let mut req = proto::req(0, "status");
-    req.set("session", json::s(&session));
+    req.set("session", session);
     req.set("state", json::s(status));
     req.set("source", json::s("hook"));
+    if matches!(
+        agents::event_name(&payload),
+        "SessionStart" | "session_start"
+    ) {
+        req.set("initial", json::b(true));
+    }
     if agent == "codex" {
         // Codex runs hooks in their own POSIX sessions. The launcher belongs
         // to the PTY for local runs, but not for a shared app server.
@@ -1176,9 +1185,6 @@ fn cmd_hook(home: &Path, args: &[String]) -> i32 {
             return 0;
         }
         req.set("hook_sid", json::n(sid as i64));
-        if agents::event_name(&payload) == "SessionStart" {
-            req.set("initial", json::b(true));
-        }
         if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
             req.set("cwd", json::s(cwd));
         }

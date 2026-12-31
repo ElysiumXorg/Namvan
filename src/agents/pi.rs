@@ -22,16 +22,14 @@ pub fn status_for_event(event: &str, busy: bool) -> Option<&'static str> {
     }
 }
 
-/// True when a process name or command line is the pi coding agent.
+/// True when an executable or script path is the pi coding agent.
 ///
 /// npm installs run as `node .../pi-coding-agent/.../cli.js`. A standalone
 /// binary is named `pi`. `pip` and other names that merely contain `pi` do not match.
 pub fn looks_like_process(text: &str) -> bool {
-    if text.contains("pi-coding-agent") {
-        return true;
-    }
     let base = text.rsplit('/').next().unwrap_or(text);
-    base == "pi"
+    matches!(base, "pi" | "pi-coding-agent")
+        || (base == "cli.js" && text.split('/').any(|part| part == "pi-coding-agent"))
 }
 
 /// Extension written by `namvan agents setup`. The marker lets uninstall

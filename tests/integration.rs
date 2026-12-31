@@ -37,6 +37,8 @@ impl Harness {
         let mut c = Command::new(bin());
         c.arg("--home").arg(&self.home);
         c.env("NAMVAN_HOME", &self.home);
+        c.env_remove("NAMVAN");
+        c.env_remove("NAMVAN_SESSION_ID");
         c.env_remove("NAMVAN_SESSION");
         c.env_remove("NAMVAN_PARENT");
         c
@@ -176,6 +178,76 @@ fn start_list_read_send_and_status() {
     let list = h.run_ok(&["list"]);
     assert!(list.contains("exited"), "{list}");
     assert!(list.contains("done"), "{list}");
+}
+
+#[test]
+fn exit_wait_tracks_the_process_not_the_name_or_agent_status() {
+    let h = Harness::new();
+    h.run_ok(&[
+        "start",
+        "--name",
+        "first",
+        "--",
+        "sh",
+        "-c",
+        "read -r go; exit 17",
+    ]);
+    // An agent may report done while the shell is still alive.
+    assert_eq!(h.run_env(&["status", "done"], "first").0, 0);
+    assert_eq!(
+        h.run_ok(&["wait", "first", "--until", "done"]).trim(),
+        "done"
+    );
+    assert_ne!(h.run(&["wait", "first", "--timeout", "0"]).0, 0);
+    let mut waiter = h
+        .cmd()
+        .args(["wait", "first", "--timeout", "4000"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(250));
+    assert!(waiter.try_wait().unwrap().is_none());
+    h.run_ok(&["rename", "first", "second"]);
+    h.run_ok(&["start", "--name", "first", "--", "sh", "-c", "exit 42"]);
+    h.run_ok(&["send", "second", "--", "finish"]);
+    let out = waiter.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"17\n");
+    assert_eq!(h.run_ok(&["wait", "first"]).trim(), "42");
+}
+
+#[test]
+fn exit_ends_unreachable_status_and_empty_mailbox_waits() {
+    let h = Harness::new();
+    h.run_ok(&["start", "--name", "worker", "--", "cat"]);
+    let wait = ["wait", "worker", "--until", "idle", "--timeout", "2000"];
+    let waiter = h.cmd().args(wait).stderr(Stdio::piped()).spawn().unwrap();
+    thread::sleep(Duration::from_millis(150));
+    h.run_ok(&["msg", "send", "worker", "--", "before-exit"]);
+    h.run_ok(&["stop", "worker", "--force"]);
+    assert_eq!(h.run_ok(&["wait", "worker"]).trim(), "137");
+    let output = waiter.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("session has exited"));
+    assert!(h.run(&wait).2.contains("session has exited"));
+    let recv = [
+        "msg",
+        "recv",
+        "--session",
+        "worker",
+        "--wait",
+        "--timeout",
+        "3000",
+    ];
+    assert!(h.run_ok(&recv).contains("before-exit"));
+    let start = Instant::now();
+    assert_eq!(h.run(&recv).0, 1);
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 #[test]

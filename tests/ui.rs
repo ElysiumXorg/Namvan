@@ -39,6 +39,8 @@ impl Harness {
         let mut c = Command::new(bin());
         c.arg("--home").arg(&self.home);
         c.env("NAMVAN_HOME", &self.home);
+        c.env_remove("NAMVAN");
+        c.env_remove("NAMVAN_SESSION_ID");
         c.env_remove("NAMVAN_SESSION");
         c.env_remove("NAMVAN_PARENT");
         c
@@ -227,6 +229,90 @@ fn plain(buf: &[u8]) -> String {
         }
     }
     out
+}
+
+#[test]
+fn ui_without_panes_restores_terminal_when_daemon_stops() {
+    let h = Harness::new();
+    let mut ui = UiPty::spawn(&h.home, 24, 100);
+    ui.wait_for("No sessions yet.", Duration::from_secs(4));
+    h.run_ok(&["daemon", "stop"]);
+    ui.drain_for(Duration::from_millis(500));
+    assert!(!ui.wait_exit(Duration::from_secs(2)).success());
+    assert!(ui.buf.windows(8).any(|w| w == b"\x1b[?1049l"));
+}
+
+#[test]
+fn ui_stays_interactive_during_a_delayed_list_response() {
+    let h = Harness::new();
+    h.run_ok(&["start", "--name", "test", "--", "cat"]);
+    let mut ui = UiPty::spawn(&h.home, 28, 100);
+    ui.wait_for("Ctrl-B commands", Duration::from_secs(4));
+    let pid = fs::read_to_string(h.home.join("namvan.pid"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert!(pid > 1);
+    struct Resume(i32);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGCONT);
+            }
+        }
+    }
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let resume = Resume(pid);
+    // Delay the background refresh beyond the control socket's read timeout.
+    ui.drain_for(Duration::from_millis(2900));
+    ui.write_all(b"\x02?");
+    ui.drain_for(Duration::from_millis(400));
+    drop(resume);
+    assert!(plain(&ui.buf).contains("any other key closes"));
+    ui.write_all(b"qback-online\r");
+    ui.wait_for("back-online", Duration::from_secs(3));
+    ui.buf.clear();
+    h.run_ok(&["start", "--name", "after-pause", "--", "cat"]);
+    ui.wait_for("after-pause", Duration::from_secs(3));
+    ui.write_all(b"\x02d");
+    assert!(ui.wait_exit(Duration::from_secs(3)).success());
+}
+
+#[test]
+fn ui_age_ticks_do_not_repaint_a_quiet_pane() {
+    let h = Harness::new();
+    h.run_ok(&[
+        "start",
+        "--name",
+        "quiet",
+        "--",
+        "sh",
+        "-c",
+        "echo STATIONARY; exec cat",
+    ]);
+    let mut ui = UiPty::spawn(&h.home, 28, 100);
+    ui.wait_for("STATIONARY", Duration::from_secs(4));
+    ui.drain_for(Duration::from_millis(300));
+    ui.buf.clear();
+    ui.drain_for(Duration::from_millis(1800));
+    let text = plain(&ui.buf);
+    assert!(text.contains("quiet"), "sidebar age was not refreshed");
+    assert!(
+        !text.contains("STATIONARY"),
+        "age update redrew the terminal"
+    );
+    ui.buf.clear();
+    ui.write_all(b"\x02b");
+    ui.wait_for("STATIONARY", Duration::from_secs(3));
+    ui.drain_for(Duration::from_millis(300));
+    ui.buf.clear();
+    ui.drain_for(Duration::from_millis(1300));
+    assert!(ui.buf.is_empty(), "collapsed sidebar caused a repaint");
+    ui.write_all(b"still-live\r");
+    ui.wait_for("still-live", Duration::from_secs(3));
+    ui.write_all(b"\x02d");
+    assert!(ui.wait_exit(Duration::from_secs(3)).success());
 }
 
 #[test]

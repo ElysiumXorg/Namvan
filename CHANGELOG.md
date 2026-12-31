@@ -8,8 +8,13 @@
 - Keep pi dialogs waiting past the 20-second fallback timeout and resume pi in the directory where the conversation started, including after `cd` on macOS.
 - Ignore Codex hooks from outside the session, use `--no-daemon` for bare Codex launches and resume, and keep the conversation directory after the shell moves.
 - Submit Codex prompts with bracketed paste and Enter, wait past session startup, and distinguish Codex help from prompts that need input.
-- Recover layout and session metadata from `recovery.json` and report save errors while retrying.
-- Share process detection across sessions, check quiet shells less often and reuse prompt matches until the screen changes.
+- Keep hooks, messages and child sessions tied to the original session across renames and name reuse. Detach children when their parent is removed.
+- Cancel queued input when the conversation or foreground job changes and show the cancellation count in `list` and `info`.
+- Ignore agent names in ordinary command arguments and discard the previous conversation ID when switching agents.
+- Recover layout and session metadata from `recovery.json` and report save errors while retrying. Retire stale recovery metadata, repair snapshot and log permissions, and preserve unfinished snapshots if no committed copy is usable.
+- Keep exit waits on the original process across renames, release waits on exit or disconnect, and stop polling by name.
+- Keep the UI responsive during delayed list refreshes, restore the terminal on daemon disconnect and avoid repainting quiet panes for sidebar age updates.
+- Share process detection across sessions, check quiet shells less often and reuse prompt matches until the screen changes. On macOS, query only the daemon's process tree.
 
 ## Initial import
 

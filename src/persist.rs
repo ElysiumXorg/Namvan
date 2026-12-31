@@ -4,8 +4,8 @@ use crate::json::{self, Value};
 use crate::{layout, paths};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,27 +21,80 @@ pub fn config_path(home: &Path) -> PathBuf {
     home.join("config")
 }
 
-/// Write `data` to `path` by replacing it with a fully flushed temporary file.
-pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
+/// Repair a reused file through its descriptor, not a possibly redirected path.
+pub fn secure_file(file: &File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a private regular file",
+        ));
     }
-    fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        if let Ok(dir) = File::open(dir) {
-            let _ = dir.sync_all();
-        }
+    if meta.mode() & 0o7777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+pub fn open_existing(path: &Path) -> io::Result<Option<File>> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => {
+            secure_file(&file)?;
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_temp(tmp: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(tmp) {
+        Ok(m) if m.is_file() => fs::remove_file(tmp),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Never truncate or inherit permissions from an abandoned temporary inode.
+fn replace_file(
+    path: &Path,
+    data: &[u8],
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    remove_temp(&tmp)?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(data)?;
+        file.sync_all()?;
+        before_publish()?;
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_dir(path)
+}
+
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    replace_file(path, data, || Ok(()))
 }
 
 pub struct SavedState {
@@ -50,8 +103,18 @@ pub struct SavedState {
 }
 
 fn read_snapshot(path: &Path) -> io::Result<Value> {
+    let mut text = String::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?
+        .read_to_string(&mut text)?;
+    parse_snapshot(&text)
+}
+
+fn parse_snapshot(text: &str) -> io::Result<Value> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid session snapshot");
-    let data = json::parse(&fs::read_to_string(path)?).map_err(|_| invalid())?;
+    let data = json::parse(text).map_err(|_| invalid())?;
     if !matches!(data.get("version"), None | Some(Value::Number(1 | 2))) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -97,7 +160,17 @@ pub fn load_state(home: &Path) -> io::Result<Option<SavedState>> {
             data,
             recovered: true,
         })),
-        Err(e) if e.kind() == NotFound && primary_error.kind() == NotFound => Ok(None),
+        Err(e) if e.kind() == NotFound && primary_error.kind() == NotFound => {
+            for path in [state_path(home), recovery_path(home)] {
+                if path.with_extension("tmp").try_exists()? {
+                    return Err(io::Error::new(
+                        InvalidData,
+                        "unfinished snapshot; preserve temporary files and run namvan doctor",
+                    ));
+                }
+            }
+            Ok(None)
+        }
         Err(_) => Err(io::Error::new(
             InvalidData,
             "cannot restore saved sessions; run namvan doctor before starting again",
@@ -105,26 +178,74 @@ pub fn load_state(home: &Path) -> io::Result<Option<SavedState>> {
     }
 }
 
-fn replace_changed(path: &Path, text: &str) -> io::Result<()> {
-    // Repainting the same screen doesn't require another fsync.
-    if fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
-        return Ok(());
+/// Run only after validating a committed snapshot and binding the daemon.
+pub fn cleanup_temps(home: &Path) -> io::Result<()> {
+    for path in [state_path(home), recovery_path(home)] {
+        remove_temp(&path.with_extension("tmp"))?;
     }
-    atomic_write(path, text.as_bytes())
+    Ok(())
+}
+
+fn snapshot_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let Some(mut file) = open_existing(path)? else {
+        return Ok(None);
+    };
+    let mut old = Vec::new();
+    file.read_to_end(&mut old)?;
+    Ok(Some(old))
 }
 
 /// The recovery copy contains current metadata, never old commands or screens.
 /// Don't duplicate the serialization when screen saving is disabled.
 pub fn save_state(home: &Path, mut root: Value, metadata: Option<Vec<Value>>) -> io::Result<()> {
+    let primary = state_path(home);
+    let recovery = recovery_path(home);
     let mut text = root.stringify();
     text.push('\n');
-    replace_changed(&state_path(home), &text)?;
-    if let Some(sessions) = metadata {
+    let copy = metadata.map(|sessions| {
         root.set("sessions", Value::Array(sessions));
-        text = root.stringify();
-        text.push('\n');
+        let mut copy = root.stringify();
+        copy.push('\n');
+        copy
+    });
+    let copy = copy.as_deref().unwrap_or(&text);
+    let old = snapshot_bytes(&primary)?;
+    let backup = snapshot_bytes(&recovery)?;
+    let update_copy = backup.as_deref() != Some(copy.as_bytes());
+    let stale = update_copy && backup.is_some();
+    let invalidate = || {
+        fs::remove_file(&recovery)?;
+        sync_dir(&recovery)
+    };
+    let update_primary = old.as_deref() != Some(text.as_bytes());
+    // Retire obsolete metadata only once the primary replacement is flushed.
+    // When recovering from the only usable file, keep it until publication.
+    let retire_first = stale
+        && update_primary
+        && old
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .is_some_and(|s| parse_snapshot(s).is_ok());
+    if update_primary {
+        replace_file(&primary, text.as_bytes(), || {
+            if retire_first {
+                invalidate()?;
+            }
+            Ok(())
+        })?;
     }
-    replace_changed(&recovery_path(home), &text)
+    if update_copy {
+        if stale && !retire_first {
+            invalidate()?;
+        }
+        atomic_write(&recovery, copy.as_bytes()).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("state.json is current, recovery.json failed: {e}"),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Preserve a distinct revision of an agent file before changing it.

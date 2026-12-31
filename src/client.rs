@@ -3,6 +3,7 @@
 use crate::b64;
 use crate::json::{self, Value};
 use crate::paths;
+use crate::persist;
 use crate::proto::{self, Frame};
 use crate::pty::{self, WinSize};
 use crate::sys;
@@ -57,13 +58,20 @@ impl Conn {
         Ok(())
     }
 
-    pub fn request(&mut self, mut req: Value) -> io::Result<Value> {
+    pub fn last_request_id(&self) -> i64 {
+        self.next_id - 1
+    }
+
+    pub fn send_request(&mut self, mut req: Value) -> io::Result<i64> {
         let id = self.next_id;
         self.next_id += 1;
         req.set("id", json::n(id));
-        let frame = Frame::json(proto::KIND_REQ, &req);
-        proto::write_frame(&mut self.stream, &frame)?;
-        self.stream.flush()?;
+        self.send_frame(&Frame::json(proto::KIND_REQ, &req))?;
+        Ok(id)
+    }
+
+    pub fn request(&mut self, req: Value) -> io::Result<Value> {
+        let id = self.send_request(req)?;
         loop {
             let frame = self.read_frame()?;
             if frame.kind == proto::KIND_EVENT {
@@ -227,8 +235,12 @@ fn spawn_daemon(home: &Path) -> io::Result<std::process::Child> {
     let exe = std::env::current_exe()?;
     // The caller holds start.lock. A quiet run shouldn't erase the last diagnostic.
     let path = paths::log_path(home);
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() != 0) {
-        fs::rename(&path, path.with_extension("log.previous"))?;
+    let previous = path.with_extension("log.previous");
+    if persist::open_existing(&path)?.is_some_and(|log| log.metadata().is_ok_and(|m| m.len() != 0))
+    {
+        fs::rename(&path, previous)?;
+    } else {
+        persist::open_existing(&previous)?;
     }
     let log = OpenOptions::new()
         .create(true)
@@ -236,6 +248,7 @@ fn spawn_daemon(home: &Path) -> io::Result<std::process::Child> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
+    persist::secure_file(&log)?;
     let log_err = log.try_clone()?;
     let mut cmd = Command::new(exe);
     cmd.arg("--home")
@@ -531,16 +544,23 @@ pub fn follow(home: &Path, name: &str) -> io::Result<i32> {
     }
 }
 
-pub fn current_session() -> Option<String> {
+/// Inherited names are launch-time labels. Send a reference that the daemon
+/// resolves in the same request as the action, never a cached name lookup.
+pub fn current_session() -> Option<Value> {
+    if std::env::var_os("NAMVAN_SESSION_ID").is_some() || std::env::var_os("NAMVAN").is_some() {
+        let mut origin = Value::obj();
+        // A missing or malformed ID inside a PTY must fail, not select a namesake.
+        origin.set(
+            "origin",
+            Value::String(std::env::var("NAMVAN_SESSION_ID").unwrap_or_default()),
+        );
+        return Some(origin);
+    }
+    // Outside a Namvan PTY, callers can still explicitly supply a name.
     std::env::var("NAMVAN_SESSION")
         .ok()
         .filter(|s| !s.is_empty())
-}
-
-pub fn current_parent() -> Option<String> {
-    std::env::var("NAMVAN_PARENT")
-        .ok()
-        .filter(|s| !s.is_empty())
+        .map(Value::String)
 }
 
 pub fn home_from_env_or_flag(flag: Option<PathBuf>) -> io::Result<PathBuf> {

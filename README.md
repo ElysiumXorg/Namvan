@@ -100,7 +100,9 @@ Namvan excludes private sessions, their child sessions and their panes from both
 
 To restore screen text, set `save_screen=yes` in the config before starting the daemon. This can store sensitive output in plain text (up to 16 KiB per non-private session). A running daemon reads this option on its next start. With the default setting, upgrading from 0.2.0 discards saved screen text and command arguments on the first successful save. Stop the previous daemon only after finishing live work.
 
-`recovery.json` stores a second copy of current metadata without screen text. If the primary snapshot is missing or malformed, Namvan can restore from this copy. If neither existing file is usable, startup fails instead of overwriting them. Preserve both files, run `namvan doctor`, then restore a known good copy. The UI and `namvan daemon status` report save failures while the daemon retries.
+`recovery.json` stores a second copy of current metadata without screen text. If the primary snapshot is missing or malformed, Namvan can restore from this copy. If neither existing file is usable or only unfinished snapshots remain, startup fails instead of overwriting them. Preserve both files and any `state.tmp` or `recovery.tmp` files, run `namvan doctor`, then restore a known good copy. Namvan cleans up abandoned temporary files after validating a committed snapshot.
+
+If `close` or `prune` removes sessions in memory but cannot finish saving, it returns an error. When `state.json` is current but the recovery write fails, the obsolete copy is no longer available for recovery. Check `namvan daemon status` or the UI while the daemon retries.
 
 Use `namvan list` to review sessions. `namvan prune` removes exited sessions except those with an agent or saved agent ID. This discards their saved screens and removes their panes. Use `namvan close NAME` to remove a specific exited session, including a conversation.
 
@@ -138,7 +140,7 @@ If you used a shared Codex server with an older Namvan build, a saved ID could b
 
 Pi reports `working` while a run is in progress, `waiting` while an extension dialog is open, and `idle` when the run settles. If pi is the session command, its exit marks the session `done`.
 
-When a Codex or pi hook reports a new conversation ID, Namvan saves its working directory with it. Later directory changes in that shell do not move the saved conversation.
+When a hook reports a new conversation ID, Namvan saves its working directory with it. Later directory changes in that shell do not move the saved conversation. Switching agents clears the previous agent's ID and directory, even if the new agent reports no ID.
 
 If hooks or the extension are not installed, namvan still looks for a `claude`, `codex`, or `pi` process in the session, including pi started from a shell and pi installed through npm or as a standalone binary. It then uses recent terminal output plus a few permission phrases on the screen. Hook reports take precedence for 20 seconds. A pi dialog is the exception: it stays `waiting` until the next status report or exit, even if the screen is quiet.
 
@@ -182,9 +184,13 @@ namvan wait alpha --until idle
 
 Sessions keep running when the client detaches, exits, or is killed. A daemon restart ends those processes and restores only non-private sessions as exited records.
 
+`namvan wait NAME` follows the original session across renames and prints its process exit code. `wait NAME --until done` can finish earlier if an agent reports `done` while its shell is still running. Waiting for an unreachable status fails when the process exits. `msg recv --wait` can still read queued messages after exit, but stops waiting once the mailbox is empty.
+
 ### Inside a session
 
-Each session process gets `NAMVAN_SESSION`, `NAMVAN_PARENT`, `NAMVAN_HOME`, and `NAMVAN_SOCK`. If `TERM` is unset or `dumb`, the session gets `xterm-256color`. If `COLORTERM` is unset, the session gets `truecolor`.
+`NAMVAN_SESSION` and `NAMVAN_PARENT` are names **at launch**. Use `namvan whoami` for current names. Hooks, status, the default parent and the default mailbox sender and receiver follow `NAMVAN_SESSION_ID` across renames. An explicit name such as `--session NAME` addresses whoever owns that name now. Closing or pruning a parent detaches its children without changing their privacy.
+
+Each session also gets `NAMVAN_HOME` and `NAMVAN_SOCK`. If `TERM` is unset or `dumb`, the session gets `xterm-256color`. If `COLORTERM` is unset, the session gets `truecolor`.
 
 ```sh
 namvan whoami
@@ -195,7 +201,7 @@ namvan msg recv --wait
 namvan msg send child --input -- ping
 ```
 
-Mailbox delivery is the default. `--input` waits until the target has been quiet, and if the target is a detected agent it also waits until that agent is waiting, idle, or done. `--force` writes immediately.
+Mailbox delivery is the default. `--input` queues text until the target is quiet and any detected agent is waiting or idle. Success means queued, not delivered. Namvan cancels pending text if the agent finishes, the conversation changes or the foreground job no longer matches. `list` and `info` show the cancellation count. These checks cannot recall bytes already written to a PTY. Prefer the mailbox for sensitive messages. `--force` skips the queue.
 
 ## Limits
 

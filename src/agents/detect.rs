@@ -61,11 +61,28 @@ fn agent_ancestors(table: &HashMap<i32, ProcInfo>) -> HashMap<i32, AgentKind> {
 }
 
 pub fn kind_from_cmd(cmd: &[String]) -> Option<AgentKind> {
-    cmd.iter().find_map(|part| kind_from_text(part))
+    kind_from_argv(cmd.iter().map(String::as_str))
 }
 
-fn kind_from_text(text: &str) -> Option<AgentKind> {
-    text.split_whitespace().find_map(kind_from_token)
+/// Inspect an executable or an interpreter's script, never a command string,
+/// option value or arbitrary argument (including `namvan hook pi` itself).
+fn kind_from_argv<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<AgentKind> {
+    let mut program = args.next()?;
+    if program.rsplit('/').next()? == "env" {
+        program = args.find(|arg| {
+            !arg.contains('=') && !matches!(*arg, "-i" | "--ignore-environment" | "--")
+        })?;
+    }
+    match program.rsplit('/').next()? {
+        "node" | "nodejs" | "bun" | "sh" | "bash" | "zsh" => {
+            let script = args.next()?;
+            if script.starts_with('-') {
+                return None;
+            }
+            kind_from_token(script)
+        }
+        _ => kind_from_token(program),
+    }
 }
 
 fn kind_from_token(token: &str) -> Option<AgentKind> {
@@ -111,21 +128,14 @@ fn linux_table() -> HashMap<i32, ProcInfo> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         let ppid = parse_ppid(&stat).unwrap_or(0);
         let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let command = if cmdline.is_empty() {
+        let agent = if cmdline.is_empty() {
             fs::read_to_string(format!("/proc/{pid}/comm"))
-                .unwrap_or_default()
-                .trim()
-                .to_string()
+                .ok()
+                .and_then(|name| kind_from_token(name.trim()))
         } else {
-            String::from_utf8_lossy(&cmdline).replace('\0', " ")
+            kind_from_argv(String::from_utf8_lossy(&cmdline).split_terminator('\0'))
         };
-        out.insert(
-            pid,
-            ProcInfo {
-                ppid,
-                agent: kind_from_text(&command),
-            },
-        );
+        out.insert(pid, ProcInfo { ppid, agent });
     }
     out
 }
@@ -137,13 +147,58 @@ fn parse_ppid(stat: &str) -> Option<i32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Listing every command on a busy Mac stalls the PTY loop. Collect only
+/// descendants of this daemon, including shell jobs in other process groups.
+#[cfg(target_os = "macos")]
+fn daemon_descendants() -> Vec<i32> {
+    let root = std::process::id() as i32;
+    let capacity = unsafe { libc::proc_listchildpids(root, std::ptr::null_mut(), 0) };
+    if capacity <= 0 {
+        return Vec::new();
+    }
+    let mut children = vec![0i32; capacity as usize + 1];
+    let mut pids = vec![root];
+    let mut seen = std::collections::HashSet::from([root]);
+    let mut i = 0;
+    while i < pids.len() {
+        let n = unsafe {
+            libc::proc_listchildpids(
+                pids[i],
+                children.as_mut_ptr().cast(),
+                std::mem::size_of_val(&children[..]) as i32,
+            )
+        };
+        for &child in children.iter().take(n.max(0) as usize) {
+            if child > 0 && seen.insert(child) {
+                pids.push(child);
+            }
+        }
+        i += 1;
+    }
+    pids.swap_remove(0);
+    pids
+}
+
 #[cfg(not(target_os = "linux"))]
 fn ps_table() -> HashMap<i32, ProcInfo> {
     let mut out = HashMap::new();
-    let Ok(output) = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,command="])
-        .output()
-    else {
+    let mut ps = Command::new("ps");
+    #[cfg(target_os = "macos")]
+    {
+        let pids = daemon_descendants();
+        if pids.is_empty() {
+            return out;
+        }
+        ps.arg("-p").arg(
+            pids.iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    ps.arg("-ax");
+    let Ok(output) = ps.args(["-o", "pid=,ppid=,command="]).output() else {
         return out;
     };
     let text = String::from_utf8_lossy(&output.stdout);
@@ -155,7 +210,7 @@ fn ps_table() -> HashMap<i32, ProcInfo> {
         let Some(ppid) = parts.next().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let agent = parts.find_map(kind_from_token);
+        let agent = kind_from_argv(parts);
         out.insert(pid, ProcInfo { ppid, agent });
     }
     out
@@ -230,6 +285,32 @@ mod tests {
             Some(AgentKind::Pi)
         );
         assert_eq!(kind_from_cmd(&["sh".into()]), None);
+    }
+
+    #[test]
+    fn only_program_and_supported_script_positions_identify_an_agent() {
+        for args in [
+            &["printf", "pi"][..],
+            &["echo", "start claude"],
+            &["sh", "-c", "codex", "pi"],
+            &["namvan", "hook", "pi"],
+            &["node", "other.js", "claude"],
+            &["env", "TERM=pi", "printf", "codex"],
+            &["node", "-e", "pi"],
+            &["/opt/pi-coding-agent/tools/printer"],
+            &["/bin/echo", "/bin/claude"],
+        ] {
+            let cmd = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            assert_eq!(kind_from_cmd(&cmd), None, "{args:?}");
+        }
+        assert_eq!(
+            kind_from_cmd(&["/usr/bin/env".into(), "TERM=xterm".into(), "pi".into()]),
+            Some(AgentKind::Pi)
+        );
+        assert_eq!(
+            kind_from_cmd(&["/bin/sh".into(), "/opt/bin/codex".into()]),
+            Some(AgentKind::Codex)
+        );
     }
 
     #[test]

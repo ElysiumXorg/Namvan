@@ -72,7 +72,8 @@ Every request carries an integer `id` and a string `op`. Every response echoes `
 | `msg_recv` | `session`, optional `wait_ms`. Response `message` or null |
 | `status` | `session`, `state` = `working` \| `waiting` \| `idle` \| `done`. Optional `source` = `manual`, `hook`, or `fallback` |
 | `seen` | Clear the unread marker for `name` |
-| `wait_status` | Hold the response until `name` reaches `status`, or `timeout_ms` expires |
+| `wait_status` | Hold the response until `name` reaches `status`, exits, or `timeout_ms` expires |
+| `wait_exit` | Wait for the process in `name` to exit, not an agent's `done` report. Returns `exit_code` (null for a restored record). Optional `timeout_ms` |
 | `subscribe` | Keep the connection open and receive events |
 | `layout_get` | Return the saved tab and pane tree, or null |
 | `layout_set` | Replace the saved layout after validating it |
@@ -81,7 +82,7 @@ Every request carries an integer `id` and a string `op`. Every response echoes `
 
 Session records include `name`, `pid`, `state`, `status`, `exit_code`, `parent`, `private`, `cmd`, `cols`, `rows`, `mailbox`, `unread`, `status_source`, `agent`, `has_agent_session`, `restored`, `age_secs`, and `status_secs`. The response `cmd` array contains only the program basename or `[private]`. The directory and conversation ID stay in the daemon. Responses can include a `state_warning` if a save failed or the metadata copy was used.
 
-A successful `start` injects `NAMVAN`, `NAMVAN_SESSION`, `NAMVAN_PARENT`, `NAMVAN_HOME`, and `NAMVAN_SOCK` into the child.
+A successful `start` injects `NAMVAN`, `NAMVAN_SESSION`, `NAMVAN_SESSION_ID`, `NAMVAN_PARENT`, `NAMVAN_HOME`, and `NAMVAN_SOCK` into the child. Session and parent names are launch-time labels. Each PTY launch gets a fresh, memory-only `NAMVAN_SESSION_ID`. For implicit actions the client sends `{"origin":"<id>"}` instead of a string in `start.parent`, `info.name` (whoami), `status.session`, `msg_send.from` or `msg_recv.session`. The daemon resolves this reference to a running session while processing that request. An expired reference fails without falling back to a name. Explicit string fields still address names. The ID prevents accidental misrouting, not access by other clients of the same uid.
 
 ## Terminal state
 
@@ -117,7 +118,7 @@ A layout is a list of tabs. Each tab is a tree of splits and session leaves, at 
 
 The sidebar can be collapsed, widened, or narrowed. Below 64 columns it hides. Night and day themes recolor chrome and default pane colors. Overlays share one frame, padding, title, and key footer. Mouse clicks select tabs, sessions, and panes. Right-click opens a menu clamped to the screen. Dragging a split or the sidebar edge resizes it.
 
-The UI redraws when input, session output, a list change, or the one-second clock says the screen is stale. Scroll mode asks the daemon for history lines and paints those cells. Leaving scroll mode returns to the live grid.
+The UI polls for session changes every 500 ms without blocking input on the reply. A synchronous command on the control connection supersedes an outstanding list refresh. A disconnected daemon ends the UI even if no panes are open. In live mode a change to an elapsed-time label redraws only the visible sidebar, not the terminal panes. Unchanged labels need no redraw. Scroll mode asks the daemon for history lines and paints those cells. Leaving scroll mode returns to the live grid.
 
 The UI requires a terminal. It is not a separate binary.
 
@@ -125,9 +126,9 @@ The UI requires a terminal. It is not a separate binary.
 
 Each session has a bounded mailbox. `msg_recv` pops the oldest message. If `wait_ms` is greater than zero and the mailbox is empty, the daemon holds the response until a message arrives, the wait expires, or the session exits.
 
-`deliver=input` writes the body to the target PTY and does not enqueue a mailbox message. With `safe` set, the daemon holds that input until the user has not typed for 700 ms. If the target is a detected Claude Code, Codex, or pi session, safe input also waits until the session is `waiting`, `idle`, or `done`. For pi, a trailing newline is sent as a carriage return so the prompt is submitted. `--force` skips the queue.
+`deliver=input` writes the body to the target PTY and does not enqueue a mailbox message. With `safe` set, the daemon holds that input until the user has not typed for 700 ms and any detected agent is `waiting` or `idle`. A new conversation, agent change or `done` cancels the queue. Private sessions retain only a transient comparison tag for the conversation ID. The daemon compares the foreground group, member PIDs and executable paths at enqueue and before each write, including retries after short writes. A changed or unidentifiable recipient cancels delivery. The session reports a `cancelled_input` count, never the discarded text. PTY writes are not atomic with process changes. `--force` skips the queue.
 
-When a child exits, the daemon enqueues a mailbox message on the parent:
+Renaming a parent updates its children's links. Closing or pruning it removes those links. When a child exits with its parent still present, the daemon enqueues a mailbox message on the parent:
 
 ```json
 {"kind":"child_exit","from":"child","to":"parent","body":"child 'child' exited with code 0"}
@@ -153,11 +154,11 @@ A Codex hook can run in a separate POSIX session from the process that launched 
 
 Pi's `ui_prompt_start` opens a `waiting` span until the next status report (normally `ui_prompt_end`) or exit. When pi is a separate foreground job inside a shell, the daemon remembers its process group so a killed job can release the wait without a closing hook. Other hook reports take precedence over fallback for 20 seconds.
 
-The daemon classifies the command at startup, then drops its arguments. When a shell needs fallback detection, the first lookup in a 500 ms sweep reads `/proc` on Linux or runs `ps` on macOS. All sessions share the resulting PID-to-agent map. Quiet shells are probed together every five seconds; input, output and pending status waits trigger the faster check. The prompt match is cached until output or a resize changes the screen. A permission phrase means `waiting`; otherwise output within six seconds means `working`, then `idle`.
+The daemon classifies the executable or a supported interpreter's script at startup, then drops the arguments. Process scans use the same rule, not arbitrary matches in argument text. When a shell needs fallback detection, the first lookup in a 500 ms sweep reads `/proc` on Linux. On macOS it walks the daemon's descendants with `proc_listchildpids` and requests only their command lines in one `ps` call. All sessions share the resulting PID-to-agent map. Quiet shells are probed together every five seconds; input, output and pending status waits trigger the faster check. The prompt match is cached until output or a resize changes the screen. A permission phrase means `waiting`; otherwise output within six seconds means `working`, then `idle`.
 
 Hook setup is never automatic. `namvan agents setup` runs only for agents on `PATH`. It merges hook groups into the user Claude settings and Codex `hooks.json`, and writes the pi extension under the pi agent directory. It backs up each file it changes, and does not remove hooks or extensions the user already had. `namvan agents uninstall` removes only commands that contain the namvan hook marker and a pi extension that contains the namvan marker.
 
-A session started with a parent may have at most 8 live children. `namvan wait NAME --until STATUS` uses `wait_status`. An idle wait cannot complete while safe input is queued. Programmatic input is formatted once at delivery: Codex receives a bracketed paste followed by Enter when paste mode is on, and pi receives a carriage return. After submission the previous idle status has a short grace period. Codex `SessionStart` reports carry `initial=true` and count as working, not completion, when a submission is outstanding.
+A session started with a parent may have at most 8 live children. `namvan wait NAME` uses `wait_exit`; `--until STATUS` uses `wait_status`. Both register once on the session, survive a rename and release their pending requests on disconnect. Process exit resolves exit and `done` waits and fails other status waits. An idle wait cannot complete while safe input is queued. Programmatic input is formatted once at delivery: Codex receives a bracketed paste followed by Enter when paste mode is on, and pi receives a carriage return. After submission the previous idle status has a short grace period. Codex `SessionStart` reports carry `initial=true` and count as working, not completion, when a submission is outstanding.
 
 ## Events
 
@@ -196,15 +197,15 @@ Keep the daemon core as the owner of PTYs, sessions, terminal state, and the soc
 
 1. Connects to the socket and completes the `NAMVAN 1` handshake.
 2. Sends requests, watches a session, or `subscribe`s and reads events.
-3. Uses `NAMVAN_SESSION` when it runs inside a session.
+3. Uses an origin reference from `NAMVAN_SESSION_ID` for implicit actions when it runs inside a session.
 
 Unknown ops already return an error, so old clients stay compatible if they ignore unknown response fields.
 
 ## Saved state
 
-The daemon checkpoints session starts, exits, renames, removals and layout changes immediately. A timer batches agent and size changes and checks for new screen output and agent working-directory changes (`/proc` on Linux, `proc_pidinfo` on macOS). For Codex and pi, the daemon binds the directory when a new conversation ID arrives and stops sampling the shell for that ID. It prefers the absolute `cwd` from a matching Codex hook when available. The daemon skips idle checkpoints and does not replace a byte-identical snapshot.
+The daemon checkpoints session starts, exits, renames, removals and layout changes immediately. A timer batches agent and size changes and checks for new screen output and agent working-directory changes (`/proc` on Linux, `proc_pidinfo` on macOS). The daemon binds the directory when a new conversation ID arrives and stops sampling the shell for that ID. An agent change through a hook or process detection invalidates the old ID and directory together. It prefers the absolute `cwd` from a matching Codex hook when available. The daemon skips idle checkpoints and does not replace a byte-identical snapshot.
 
-Version 2 of `$NAMVAN_HOME/state.json` stores non-private session names, program basenames, sizes, parent relationships and the corresponding layout. Only agent sessions include the directory and conversation ID. `save_screen=yes` additionally saves up to 16 KiB of screen text per non-private session. The default is off. A metadata-only `recovery.json` mirrors the same sessions, not earlier revisions. Both files use a flushed temporary file and atomic rename. A failed save is reported and retried. Loading validates the session list and layout before writing; unreadable or unsupported versions are not silently replaced.
+Version 2 of `$NAMVAN_HOME/state.json` stores non-private session names, program basenames, sizes, parent relationships and the corresponding layout. Only agent sessions include the directory and conversation ID. `save_screen=yes` additionally saves up to 16 KiB of screen text per non-private session. The default is off. A metadata-only `recovery.json` mirrors the same sessions, not earlier revisions. Both files use a fresh `0600` temporary file, flush and atomic rename. Identical snapshots and reused daemon logs have their permissions checked too. When metadata changes, the daemon retires the stale recovery copy after flushing the new primary and before publishing it. If recovery is the only usable file, it stays until the primary is published. Save failures are reported and retried; `close` and `prune` return an error after an incomplete save even if the in-memory removal succeeded. Startup validates the session list and layout before discarding stale temporary files. Unreadable or unsupported versions are not silently replaced.
 
 On startup the daemon imports legacy snapshots without retaining argv. Restored sessions start as exited. `resume` only constructs `claude --resume`, `codex resume --no-daemon`, `pi --session` or `pi --resume`. An exec failure is reported over a close-on-exec socket so the original record remains available for retry.
 

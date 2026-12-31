@@ -38,6 +38,8 @@ impl Harness {
         c.arg("--home").arg(&self.home);
         c.env("NAMVAN_HOME", &self.home);
         c.env("HOME", &self.user_home);
+        c.env_remove("NAMVAN");
+        c.env_remove("NAMVAN_SESSION_ID");
         c.env_remove("NAMVAN_SESSION");
         c.env_remove("NAMVAN_PARENT");
         c.env_remove("CODEX_HOME");
@@ -70,6 +72,13 @@ impl Harness {
         )
     }
 
+    fn agent_script(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.user_home.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
     fn info(&self, name: &str) -> String {
         self.run_ok(&["info", name, "--json"])
     }
@@ -86,15 +95,6 @@ impl Harness {
             }
             thread::sleep(Duration::from_millis(40));
         }
-    }
-
-    fn wait_screen_absent_then_present(&self, name: &str, needle: &str) {
-        thread::sleep(Duration::from_millis(250));
-        let early = self.run_ok(&["screen", name]);
-        assert!(
-            !early.contains(needle),
-            "safe input arrived while the session was still quiet-waiting: {early}"
-        );
     }
 }
 
@@ -341,10 +341,16 @@ fn codex_submits_once_and_keeps_raw_bytes() {
     let h = Harness::new();
     let expected =
         b"\x1b[200~one\x1b[201~\r\x1b[200~two\nlines\x1b[201~\r\x1b[200~three\x1b[201~\rraw\n";
+    let tool = h.agent_script("codex",
+        r#"stty raw -echo; "$2" hook codex '{"hook_event_name":"Stop"}'; printf '\033[?2004hREADY'; dd bs=1 count="$1" of="$HOME/input" 2>/dev/null; echo COMPLETE; cat"#);
     h.run_ok(&[
-        "start", "--name", "editor", "--", "sh", "-c",
-        r#"stty raw -echo; "$2" hook codex '{"hook_event_name":"Stop"}'; printf '\033[?2004hREADY'; dd bs=1 count="$1" of="$HOME/input" 2>/dev/null; echo COMPLETE; cat"#,
-        "codex", &expected.len().to_string(), bin().to_str().unwrap(),
+        "start",
+        "--name",
+        "editor",
+        "--",
+        tool.to_str().unwrap(),
+        &expected.len().to_string(),
+        bin().to_str().unwrap(),
     ]);
     let start = Instant::now();
     while !h.run_ok(&["screen", "editor"]).contains("READY") {
@@ -383,13 +389,8 @@ fn codex_submits_once_and_keeps_raw_bytes() {
 #[test]
 fn codex_session_start_is_not_turn_completion() {
     let h = Harness::new();
-    h.run_ok(&[
-        "start",
-        "--name",
-        "turn",
-        "--",
-        "sh",
-        "-c",
+    let tool = h.agent_script(
+        "codex",
         r#"read -r prompt
            sleep 0.2
            "$1" hook codex '{"hook_event_name":"SessionStart","session_id":"turn-id"}'
@@ -398,7 +399,13 @@ fn codex_session_start_is_not_turn_completion() {
            read -r finish
            "$1" hook codex '{"hook_event_name":"Stop","session_id":"turn-id"}'
            cat"#,
-        "codex",
+    );
+    h.run_ok(&[
+        "start",
+        "--name",
+        "turn",
+        "--",
+        tool.to_str().unwrap(),
         bin().to_str().unwrap(),
     ]);
     h.run_ok(&["send", "turn", "--", "question"]);
@@ -450,11 +457,9 @@ fn codex_returning_to_a_shell_releases_fallback_status() {
 #[test]
 fn fallback_detects_agent_command_and_permission_screen() {
     let h = Harness::new();
-    // Real Claude Code is not installed here. The session command contains the
-    // agent name, which is the fallback signal used when hooks are absent.
-    h.run_ok(&[
-        "start", "--name", "named", "--", "bash", "-c", "sleep 20", "claude",
-    ]);
+    // Exercise a named executable, not a shell argument containing an agent name.
+    let tool = h.agent_script("claude", "echo \"$1\"; sleep 20");
+    h.run_ok(&["start", "--name", "named", "--", tool.to_str().unwrap()]);
     let info = h.wait_info("named", "\"agent\":\"claude\"", Duration::from_secs(3));
     assert!(info.contains("\"agent\":\"claude\""), "{info}");
 
@@ -463,10 +468,8 @@ fn fallback_detects_agent_command_and_permission_screen() {
         "--name",
         "prompt",
         "--",
-        "bash",
-        "-c",
-        "printf 'Do you want to proceed?\\n'; sleep 20",
-        "claude",
+        tool.to_str().unwrap(),
+        "Do you want to proceed?",
     ]);
     let info = h.wait_info("prompt", "\"status\":\"waiting\"", Duration::from_secs(4));
     assert!(info.contains("\"status_source\":\"fallback\""), "{info}");
@@ -485,6 +488,7 @@ fn safe_input_waits_for_quiet_and_force_delivers_immediately() {
         "stty -echo; cat",
     ]);
     thread::sleep(Duration::from_millis(200));
+    let typed = Instant::now();
     h.run_ok(&["send", "typist", "--no-enter", "--", "user-is-typing"]);
 
     let (code, _, err) = h.run_env(
@@ -492,11 +496,16 @@ fn safe_input_waits_for_quiet_and_force_delivers_immediately() {
         "cli",
     );
     assert_eq!(code, 0, "{err}");
-    h.wait_screen_absent_then_present("typist", "SAFE-MESSAGE");
     let start = Instant::now();
     loop {
         let screen = h.run_ok(&["screen", "typist"]);
         if screen.contains("SAFE-MESSAGE") {
+            // The quiet period starts at typing, not when the send CLI exits.
+            // Starting another CLI to read the screen can itself take time.
+            assert!(
+                typed.elapsed() >= Duration::from_millis(700),
+                "input arrived too early"
+            );
             break;
         }
         if start.elapsed() > Duration::from_secs(3) {

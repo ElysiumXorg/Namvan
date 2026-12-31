@@ -36,6 +36,8 @@ impl Harness {
         c.env("NAMVAN_HOME", &self.home);
         c.env("HOME", &self.user_home);
         c.env("PI_CODING_AGENT_DIR", self.user_home.join("pi-agent"));
+        c.env_remove("NAMVAN");
+        c.env_remove("NAMVAN_SESSION_ID");
         c.env_remove("NAMVAN_SESSION");
         c.env_remove("NAMVAN_PARENT");
         c.env_remove("CODEX_HOME");
@@ -615,7 +617,7 @@ fn hook_is_quiet_when_namvan_is_down() {
 fn safe_input_waits_until_pi_is_idle() {
     let h = Harness::new();
     h.run_ok(&["daemon", "start"]);
-    h.run_ok(&["start", "--name", "pi-in", "--", "sh", "-c", "sleep 1; cat"]);
+    h.run_ok(&["start", "--name", "pi-in", "--", "cat"]);
     let working = h
         .cmd()
         .env("NAMVAN_SESSION", "pi-in")

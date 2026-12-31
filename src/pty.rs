@@ -277,6 +277,66 @@ fn build_env(extra: &[(String, String)]) -> io::Result<Vec<CString>> {
         .collect()
 }
 
+/// A foreground process group can survive a change of reader (including exec
+/// with the same PID). Sample membership and executable paths, never arguments.
+/// Only delayed input pays for this check, at enqueue and just before writing.
+#[derive(PartialEq, Eq)]
+pub struct ForegroundJob {
+    group: i32,
+    members: Vec<(i32, Vec<u8>)>,
+}
+
+pub fn foreground_job(master: RawFd) -> Option<ForegroundJob> {
+    let group = unsafe { libc::tcgetpgrp(master) };
+    if group <= 0 {
+        return None;
+    }
+    let mut members = Vec::new();
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if unsafe { libc::getpgid(pid) } == group {
+            let exe = std::fs::read_link(entry.path().join("exe")).ok()?;
+            members.push((pid, exe.as_os_str().as_bytes().to_vec()));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let capacity = unsafe { libc::proc_listpgrppids(group, std::ptr::null_mut(), 0) };
+        if capacity <= 0 {
+            return None;
+        }
+        let mut pids = vec![0i32; capacity as usize + 1];
+        let count = unsafe {
+            libc::proc_listpgrppids(
+                group,
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(&pids[..]) as i32,
+            )
+        };
+        if count <= 0 || count as usize >= pids.len() {
+            return None;
+        }
+        for &pid in &pids[..count as usize] {
+            let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+            if n <= 0 {
+                return None;
+            }
+            members.push((pid, path[..n as usize].to_vec()));
+        }
+    }
+    members.sort_unstable_by_key(|(pid, _)| *pid);
+    (!members.is_empty() && unsafe { libc::tcgetpgrp(master) } == group)
+        .then_some(ForegroundJob { group, members })
+}
+
 /// Signal zero checks existence without sending a signal. A permission
 /// error does not mean the job has exited.
 pub fn group_exited(group: libc::pid_t) -> bool {
