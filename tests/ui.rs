@@ -230,6 +230,55 @@ fn plain(buf: &[u8]) -> String {
 }
 
 #[test]
+fn ui_private_session_survives_detach_but_never_reaches_disk() {
+    let h = Harness::new();
+    let mut ui = UiPty::spawn(&h.home, 24, 100);
+    ui.wait_for("No sessions yet.", Duration::from_secs(4));
+    ui.write_all(b"\x02p");
+    ui.wait_for("new private session name", Duration::from_secs(3));
+    ui.write_all(b"scratch\r");
+    ui.wait_for("empty for shell", Duration::from_secs(3));
+    ui.write_all(b"cat\r");
+    ui.wait_for("private · scratch", Duration::from_secs(4));
+    ui.write_all(b"\x02d");
+    assert!(ui.wait_exit(Duration::from_secs(3)).success());
+    assert!(h.run_ok(&["info", "scratch"]).contains("[private]"));
+    h.run_ok(&["daemon", "stop"]);
+    assert!(!h.home.join("state.json").exists());
+    assert!(!h.home.join("recovery.json").exists());
+}
+
+#[test]
+fn ui_resumes_only_the_selected_conversation() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new();
+    h.run_ok(&["daemon", "stop"]);
+    let pi = h.home.join("pi");
+    fs::write(&pi, "#!/bin/sh\nprintf 'RESUMED:%s\\n' \"$*\"\ncat\n").unwrap();
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(h.home.join("state.json"), r#"{"sessions":[{"name":"first","agent":"pi","agent_session":"one"},{"name":"second","agent":"pi","agent_session":"two"}]}"#).unwrap();
+    let path = format!("{}:/usr/bin:/bin", h.home.display());
+    assert!(h
+        .cmd()
+        .env("PATH", path)
+        .args(["daemon", "start"])
+        .status()
+        .unwrap()
+        .success());
+    let mut ui = UiPty::spawn(&h.home, 24, 100);
+    ui.wait_for("Resume pi session?", Duration::from_secs(4));
+    ui.write_all(b"y");
+    ui.wait_for("RESUMED:--session one", Duration::from_secs(4));
+    ui.write_all(b"n");
+    ui.write_all(b"\x02d");
+    assert!(ui.wait_exit(Duration::from_secs(3)).success());
+    assert!(h.run_ok(&["info", "first"]).contains("running"));
+    assert!(h
+        .run_ok(&["info", "second", "--json"])
+        .contains("\"restored\":true"));
+}
+
+#[test]
 fn ui_shows_sidebar_live_output_and_waiting_marker() {
     let h = Harness::new();
     h.run_ok(&[

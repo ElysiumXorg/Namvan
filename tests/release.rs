@@ -20,13 +20,14 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let id = NEXT.fetch_add(1, Ordering::SeqCst);
-        let stamp = format!("{}-{}-{}", std::process::id(), id, now_nanos());
-        let home = std::env::temp_dir().join(format!("namvan-rel-{stamp}"));
-        let user_home = std::env::temp_dir().join(format!("namvan-rel-home-{stamp}"));
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&user_home).unwrap();
-        let h = Self { home, user_home };
+        let h = Self::without_daemon();
+        h.run_ok(&["daemon", "start"]);
+        h
+    }
+
+    fn saving_screens() -> Self {
+        let h = Self::without_daemon();
+        fs::write(h.home.join("config"), "save_screen=yes\n").unwrap();
         h.run_ok(&["daemon", "start"]);
         h
     }
@@ -97,7 +98,10 @@ fn wait_screen(h: &Harness, name: &str, needle: &str) {
 fn version_doctor_and_completions() {
     let out = Command::new(bin()).arg("--version").output().unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "namvan 0.2.0");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        concat!("namvan ", env!("CARGO_PKG_VERSION"))
+    );
 
     let bash = Command::new(bin())
         .args(["completions", "bash"])
@@ -108,7 +112,10 @@ fn version_doctor_and_completions() {
     let h = Harness::new();
     let doctor = h.cmd().arg("doctor").output().unwrap();
     let text = String::from_utf8_lossy(&doctor.stdout);
-    assert!(text.contains("ok version 0.2.0"), "{text}");
+    assert!(
+        text.contains(concat!("ok version ", env!("CARGO_PKG_VERSION"))),
+        "{text}"
+    );
     assert!(text.contains("ok daemon"), "{text}");
 }
 
@@ -116,7 +123,7 @@ fn version_doctor_and_completions() {
 fn storage_skips_idle_snapshot_but_saves_new_output() {
     use std::os::unix::fs::MetadataExt;
 
-    let h = Harness::new();
+    let h = Harness::saving_screens();
     h.run_ok(&["start", "--name", "quiet", "--", "cat"]);
     let state = h.home.join("state.json");
     let original = fs::File::open(&state).unwrap();
@@ -137,6 +144,138 @@ fn storage_skips_idle_snapshot_but_saves_new_output() {
         assert!(start.elapsed() < Duration::from_secs(8), "lost PTY output");
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn privacy_defaults_hide_arguments_and_do_not_record_output() {
+    let h = Harness::new();
+    h.run_ok(&[
+        "start",
+        "--name",
+        "demo",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo screen-marker; cat",
+        "argument-marker",
+    ]);
+    wait_screen(&h, "demo", "screen-marker");
+    for args in [
+        &["list"][..],
+        &["list", "--json"],
+        &["info", "demo"],
+        &["info", "demo", "--json"],
+    ] {
+        let text = h.run_ok(args);
+        assert!(text.contains("sh"));
+        assert!(!text.contains("marker") && !text.contains("/bin/") && !text.contains("\"cwd\""));
+    }
+    h.run_ok(&["daemon", "stop"]);
+    for file in ["state.json", "recovery.json"] {
+        let text = fs::read_to_string(h.home.join(file)).unwrap();
+        assert!(text.contains("demo"));
+        assert!(
+            !text.contains("marker") && !text.contains("\"screen\"") && !text.contains("/bin/")
+        );
+    }
+    assert!(!h.run_ok(&["screen", "demo"]).contains("screen-marker"));
+}
+
+#[test]
+fn privacy_migrates_legacy_snapshots_without_replaying_sensitive_text() {
+    let h = Harness::without_daemon();
+    fs::write(h.home.join("state.json"), r#"{"version":1,"sessions":[{"name":"old","cmd":["/bin/sh","-c","legacy-argument"],"screen":"legacy-output","cwd":"legacy-directory"}]}"#).unwrap();
+    let info = h.run_ok(&["info", "old", "--json"]);
+    assert!(info.contains("\"cmd\":[\"sh\"]"));
+    assert!(!info.contains("legacy-") && !h.run_ok(&["screen", "old"]).contains("legacy-"));
+    for file in ["state.json", "recovery.json"] {
+        let text = fs::read_to_string(h.home.join(file)).unwrap();
+        assert!(text.contains("\"version\":2"));
+        assert!(!text.contains("legacy-") && !text.contains("/bin/"));
+    }
+}
+
+#[test]
+fn privacy_excludes_private_children_and_layout_even_with_screen_saving() {
+    let h = Harness::saving_screens();
+    h.run_ok(&["start", "--private", "--name", "keep", "--", "cat"]);
+    h.run_ok(&["start", "--parent", "keep", "--name", "nested", "--", "cat"]);
+    assert!(h
+        .run_ok(&["info", "nested", "--json"])
+        .contains("\"private\":true"));
+    set_layout(&h.home);
+    assert!(read_layout(&h.home).contains("keep"));
+    h.run_ok(&["start", "--name", "public", "--", "cat"]);
+    h.run_ok(&["daemon", "stop"]);
+    for file in ["state.json", "recovery.json"] {
+        let state = fs::read_to_string(h.home.join(file)).unwrap();
+        assert!(state.contains("public"));
+        assert!(!state.contains("keep") && !state.contains("nested"));
+    }
+    let list = h.run_ok(&["list"]);
+    assert!(!list.contains("keep") && !list.contains("nested"));
+}
+
+#[test]
+fn recovery_keeps_metadata_but_not_screens_when_the_snapshot_breaks() {
+    let h = Harness::saving_screens();
+    h.run_ok(&[
+        "start",
+        "--name",
+        "keep",
+        "--",
+        "sh",
+        "-c",
+        "echo visible-marker; cat",
+    ]);
+    wait_screen(&h, "keep", "visible-marker");
+    set_layout(&h.home);
+    h.run_ok(&["daemon", "stop"]);
+    let state = h.home.join("state.json");
+    assert!(fs::read_to_string(&state)
+        .unwrap()
+        .contains("visible-marker"));
+    assert!(!fs::read_to_string(h.home.join("recovery.json"))
+        .unwrap()
+        .contains("visible-marker"));
+    fs::write(&state, b"{broken").unwrap();
+    assert!(h.run_ok(&["list"]).contains("keep"));
+    assert!(read_layout(&h.home).contains("keep"));
+    assert!(h.run_ok(&["list", "--json"]).contains("state_warning"));
+    h.run_ok(&["close", "keep"]);
+    h.run_ok(&["daemon", "stop"]);
+    fs::write(&state, b"{}").unwrap();
+    assert!(!h.run_ok(&["list"]).contains("keep"));
+}
+
+#[test]
+fn recovery_never_overwrites_unreadable_state_without_a_valid_copy() {
+    let h = Harness::without_daemon();
+    let path = h.home.join("state.json");
+    fs::write(&path, b"{broken").unwrap();
+    let out = h.cmd().args(["daemon", "start"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("doctor"));
+    assert_eq!(fs::read(&path).unwrap(), b"{broken");
+}
+
+#[test]
+fn recovery_reports_failed_writes_and_retries() {
+    let h = Harness::new();
+    let tmp = h.home.join("state.tmp");
+    fs::create_dir(&tmp).unwrap();
+    h.run_ok(&["start", "--name", "pending", "--", "cat"]);
+    let status = h.cmd().args(["daemon", "status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stderr).contains("not saved"));
+    fs::remove_dir(tmp).unwrap();
+    let start = Instant::now();
+    while h.run_ok(&["list", "--json"]).contains("state_warning") {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(fs::read_to_string(h.home.join("state.json"))
+        .unwrap()
+        .contains("pending"));
 }
 
 #[test]
@@ -216,7 +355,7 @@ fn storage_rotates_nonempty_daemon_logs_only() {
 
 #[test]
 fn restart_restores_layout_and_does_not_rerun_commands() {
-    let h = Harness::new();
+    let h = Harness::saving_screens();
     let marker = h.home.join("ran-once");
     let script = format!(
         "printf 'KEEP-SCREEN\\n'; printf ran >> '{}'; sleep 30",

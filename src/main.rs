@@ -123,7 +123,8 @@ Daemon:
   ping                          Check daemon liveness
 
 Sessions:
-  start [--name N] [--parent P] [--cwd D] [--cols C] [--rows R] -- CMD...
+  start [--private] [--name N] [--parent P] [--cwd D] [--cols C] [--rows R] -- CMD...
+                                --private keeps this session and its children out of saved state
   list [--json]                 List sessions, state, status, and exit code
   info NAME [--json]            Show one session
   read NAME [--bytes N] [--follow]
@@ -203,6 +204,7 @@ fn cmd_daemon(home: &Path, args: &[String]) -> i32 {
             if client::daemon_running(home) {
                 match Conn::connect(home).and_then(|mut c| c.request(proto::req(0, "ping"))) {
                     Ok(resp) => {
+                        show_state_warning(&resp);
                         let pid = resp.get("pid").and_then(Value::as_i64).unwrap_or(0);
                         let n = resp.get("sessions").and_then(Value::as_i64).unwrap_or(0);
                         println!("running pid={pid} sessions={n}");
@@ -225,6 +227,12 @@ fn cmd_daemon(home: &Path, args: &[String]) -> i32 {
     }
 }
 
+fn show_state_warning(resp: &Value) {
+    if let Some(warning) = resp.get("state_warning").and_then(Value::as_str) {
+        eprintln!("namvan: {warning}");
+    }
+}
+
 fn with_conn(home: &Path) -> Result<Conn, i32> {
     if let Err(e) = client::ensure_daemon(home) {
         eprintln!("namvan: {e}");
@@ -239,6 +247,7 @@ fn with_conn(home: &Path) -> Result<Conn, i32> {
 fn cmd_start(home: &Path, args: &[String]) -> i32 {
     let mut name: Option<String> = None;
     let mut parent: Option<String> = client::current_session();
+    let mut private = false;
     let mut cwd: Option<String> = env::current_dir().ok().map(|p| p.display().to_string());
     let mut cols: i64 = 80;
     let mut rows: i64 = 24;
@@ -259,6 +268,7 @@ fn cmd_start(home: &Path, args: &[String]) -> i32 {
                 parent = args.get(i).cloned();
             }
             "--no-parent" => parent = None,
+            "--private" => private = true,
             "--cwd" => {
                 i += 1;
                 cwd = args.get(i).cloned();
@@ -291,6 +301,7 @@ fn cmd_start(home: &Path, args: &[String]) -> i32 {
         Err(c) => return c,
     };
     let mut req = proto::req(0, "start");
+    req.set("private", json::b(private));
     if let Some(n) = name {
         req.set("name", json::s(&n));
     }
@@ -312,6 +323,7 @@ fn cmd_start(home: &Path, args: &[String]) -> i32 {
                 eprintln!("namvan: {e}");
                 return 1;
             }
+            show_state_warning(&resp);
             if let Some(session) = resp.get("session") {
                 let n = session.get("name").and_then(Value::as_str).unwrap_or("?");
                 let pid = session.get("pid").and_then(Value::as_i64).unwrap_or(0);
@@ -334,6 +346,7 @@ fn cmd_list(home: &Path, args: &[String]) -> i32 {
     };
     match conn.request(proto::req(0, "list")) {
         Ok(resp) => {
+            show_state_warning(&resp);
             if let Err(e) = client::expect_ok(&resp) {
                 eprintln!("namvan: {e}");
                 return 1;
@@ -593,6 +606,7 @@ fn cmd_rename(home: &Path, args: &[String]) -> i32 {
     req.set("new_name", crate::json::s(&args[1]));
     match conn.request(req) {
         Ok(resp) => {
+            show_state_warning(&resp);
             if let Err(e) = client::expect_ok(&resp) {
                 eprintln!("namvan: {e}");
                 return 1;
@@ -668,6 +682,7 @@ fn cmd_close(home: &Path, op: &str, args: &[String]) -> i32 {
                 eprintln!("namvan: {e}");
                 return 1;
             }
+            show_state_warning(&resp);
             if let Some(n) = resp.get("removed").and_then(Value::as_i64) {
                 println!("removed {n}");
             }
@@ -1174,6 +1189,7 @@ fn cmd_resume(home: &Path, args: &[String]) -> i32 {
                 eprintln!("namvan: {e}");
                 return 1;
             }
+            show_state_warning(&resp);
             println!("resumed {name}");
             0
         }

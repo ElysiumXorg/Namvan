@@ -21,7 +21,7 @@ rm -f "$HOME/.local/share/zsh/site-functions/_namvan"
 if [ "${1:-}" = "--purge" ]; then
   # A custom runtime directory may also contain files not owned by Namvan.
   if [ "$runtime" = "$HOME/.namvan" ] || [ -f "$runtime/namvan.log" ]; then
-    for file in namvan.log namvan.log.previous namvan.pid start.lock state.json state.tmp config config.tmp ui.conf ui.tmp; do
+    for file in namvan.log namvan.log.previous namvan.pid start.lock state.json state.tmp recovery.json recovery.tmp config config.tmp ui.conf ui.tmp; do
       rm -f -- "$runtime/$file"
     done
     if [ "$runtime" = "$HOME/.namvan" ]; then

@@ -44,6 +44,7 @@ Keyboard:
 | --- | --- |
 | Type normally | Send keys to the focused pane |
 | `Ctrl-B` then `n` | Create a session |
+| `Ctrl-B` then `p` | Create a private session that Namvan will not save |
 | `Ctrl-B` then `j` / `k` | Next / previous session |
 | `Ctrl-B` then `a` | Jump to the next session that is waiting or unread |
 | `Ctrl-B` then `r` | Rename the selected session |
@@ -80,19 +81,32 @@ confirm_stop=yes
 sidebar=30
 shell=
 resume=ask
+save_screen=no
 ```
 
 `theme` is `night` or `day`. `icons` is `unicode` or `nerd`. `shell` is the command used when a new session has an empty command; empty means `$SHELL`. `resume=ask` offers to resume saved Claude Code, Codex, and pi conversations after a restart. `resume=no` skips that prompt. The settings panel still writes this file. An older `ui.conf` is still read.
 
-## Recovery
+## Privacy and recovery
 
-The daemon saves the layout, commands, working directories and last screen text to `$NAMVAN_HOME/state.json`. Screen text and arguments may contain sensitive data. The daemon skips idle writes. When data changes, it flushes a temporary file and replaces the previous snapshot.
+By default Namvan saves session names, program names, pane sizes and layout in `$NAMVAN_HOME/state.json`, **not** command arguments or terminal text. Agent sessions also keep their working directory and conversation ID for resume. `namvan list` and `namvan info`, including `--json`, do not show arguments, paths or conversation IDs. Choose session names you are comfortable displaying.
+
+For a session that should not survive a daemon restart, use `Ctrl-B p` or:
+
+```sh
+namvan start --private --name scratch -- sh
+```
+
+Namvan excludes private sessions, their child sessions and their panes from both saved files. Detach still works. This is not isolation: clients running under your account can still access live sessions. Shell history, agent transcripts and files written by other programs are outside Namvan's control.
+
+To restore screen text, set `save_screen=yes` in the config before starting the daemon. This can store sensitive output in plain text (up to 16 KiB per non-private session). A running daemon reads this option on its next start. With the default setting, upgrading from 0.2.0 discards saved screen text and command arguments on the first successful save. Stop the previous daemon only after finishing live work.
+
+`recovery.json` stores a second copy of current metadata without screen text. If the primary snapshot is missing or malformed, Namvan can restore from this copy. If neither existing file is usable, startup fails instead of overwriting them. Preserve both files, run `namvan doctor`, then restore a known good copy. The UI and `namvan daemon status` report save failures while the daemon retries.
 
 Use `namvan list` to review sessions. `namvan prune` removes exited sessions except those with an agent or saved agent ID. This discards their saved screens and removes their panes. Use `namvan close NAME` to remove a specific exited session, including a conversation.
 
 When the background daemon starts, a nonempty `namvan.log` becomes `namvan.log.previous`, replacing the previous diagnostic log. Agent setup and guide installation reuse identical backups rather than making a new copy of the same contents.
 
-After a daemon restart or reboot, namvan restores the layout and the saved screen text. It does not rerun the saved commands. Shells and other programs come back as exited sessions. If a saved session was Claude Code, Codex, or pi, the UI asks whether to resume those conversations. Resume runs `claude --resume`, `codex resume`, or `pi --session`, with the saved session id when a hook or the pi extension recorded one. If pi has no saved id, resume runs `pi --resume`. Resume starts the agent in the saved working directory and does not replay the original flags.
+After a restart, saved sessions come back as exited. No command is rerun automatically. The UI asks about each saved agent conversation separately: `y` resumes it, `n` skips it and `Esc` skips the rest. Skipped conversations stay available. Resume runs `claude --resume`, `codex resume`, or `pi --session` in the saved directory, using the recorded session ID when available. Without an ID, pi uses `pi --resume`. If the directory or executable is unavailable, fix it and retry:
 
 ```sh
 namvan resume NAME
@@ -160,7 +174,7 @@ namvan wait alpha --until idle
 
 `start` runs the command directly. Use `sh -c '...'` when you want a shell. If `--name` is omitted, the daemon assigns `s1`, `s2`, and so on.
 
-Sessions keep running when the client detaches, exits, or is killed. A daemon restart ends those processes and restores them as saved sessions.
+Sessions keep running when the client detaches, exits, or is killed. A daemon restart ends those processes and restores only non-private sessions as exited records.
 
 ### Inside a session
 

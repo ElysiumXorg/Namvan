@@ -97,7 +97,10 @@ struct Session {
     pid: libc::pid_t,
     master: RawFd,
     parent: Option<String>,
-    cmd: Vec<String>,
+    program: String,
+    private: bool,
+    direct_agent: Option<detect::AgentKind>,
+    screen_prompt: Option<bool>,
     cwd: Option<String>,
     run: RunState,
     status: Status,
@@ -127,7 +130,6 @@ struct Session {
     last_user_input: Option<Instant>,
     last_hook: Option<Instant>,
     last_submit: Option<Instant>,
-    last_scan: Instant,
 }
 
 struct Client {
@@ -157,14 +159,26 @@ pub struct Daemon {
     shutdown: bool,
     layout: Value,
     state_dirty: bool,
+    save_screen: bool,
+    save_error: Option<String>,
+    recovered: bool,
     last_persist: Instant,
+    last_scan: Instant,
+    last_idle_probe: Instant,
+    scan: detect::Scan,
 }
 
 pub fn run_foreground(home: &Path) -> io::Result<()> {
     sys::ignore_sigpipe();
     paths::ensure_home(home)?;
+    let saved = persist::load_state(home)?;
     let mut daemon = Daemon::bind(home)?;
-    daemon.restore_state();
+    if let Some(saved) = saved {
+        daemon.recovered = saved.recovered;
+        daemon.restore_state(&saved.data);
+        // Migrate legacy arguments and remove screens when saving is off.
+        daemon.persist_now();
+    }
     daemon.install_signals()?;
     daemon.write_pid()?;
     daemon.event_loop()
@@ -203,7 +217,13 @@ impl Daemon {
             shutdown: false,
             layout: Value::Null,
             state_dirty: false,
+            save_screen: persist::Config::load(home).save_screen,
+            save_error: None,
+            recovered: false,
             last_persist: Instant::now(),
+            last_scan: Instant::now(),
+            last_idle_probe: Instant::now(),
+            scan: detect::Scan::default(),
         })
     }
 
@@ -267,10 +287,12 @@ impl Daemon {
             }
             for w in &session.status_waiters {
                 timeout = timeout.min(w.deadline.saturating_duration_since(now));
-                if w.want == Status::Idle {
+                if w.want == Status::Idle && session.status == Status::Idle {
                     if let Some(at) = session.last_submit {
                         let ready_at = at + Duration::from_millis(SUBMIT_IDLE_GRACE_MS);
-                        timeout = timeout.min(ready_at.saturating_duration_since(now));
+                        if ready_at > now {
+                            timeout = timeout.min(ready_at - now);
+                        }
                     }
                 }
             }
@@ -606,7 +628,7 @@ impl Daemon {
                 resp.set("protocol", json::n(1));
                 self.reply(fd, resp);
             }
-            "start" => self.op_start(fd, id, &req),
+            "start" => self.op_start(fd, id, &req, false),
             "list" => self.op_list(fd, id),
             "read" => self.op_read(fd, id, &req),
             "send" => self.op_send(fd, id, &req),
@@ -642,7 +664,7 @@ impl Daemon {
         }
     }
 
-    fn op_start(&mut self, fd: RawFd, id: i64, req: &Value) {
+    fn op_start(&mut self, fd: RawFd, id: i64, req: &Value, resuming: bool) {
         if self.shutdown {
             self.reply(fd, proto::err(id, "daemon is shutting down"));
             return;
@@ -688,7 +710,7 @@ impl Daemon {
             self.reply(fd, proto::err(id, "invalid session name"));
             return;
         }
-        if self.sessions.contains_key(&name) {
+        if !resuming && self.sessions.contains_key(&name) {
             self.reply(fd, proto::err(id, "session already exists"));
             return;
         }
@@ -719,6 +741,11 @@ impl Daemon {
                 return;
             }
         }
+        let private = req.get("private").and_then(Value::as_bool).unwrap_or(false)
+            || parent
+                .as_ref()
+                .and_then(|p| self.sessions.get(p))
+                .is_some_and(|s| s.private);
         let cwd = req.get("cwd").and_then(Value::as_str).map(PathBuf::from);
         let cwd_store = cwd.as_ref().map(|p| p.display().to_string()).or_else(|| {
             std::env::current_dir()
@@ -756,18 +783,27 @@ impl Daemon {
                 return;
             }
         };
+        // Classify once, then discard argv. A resumed record stays intact until
+        // the replacement process has successfully entered its executable.
+        let direct_agent = detect::kind_from_cmd(&cmd);
+        let saved = self.sessions.get(&name);
         let session = Session {
             name: name.clone(),
             pid: spawned.pid,
             master: spawned.master,
-            parent: parent.clone(),
-            cmd,
+            parent: parent
+                .clone()
+                .or_else(|| saved.and_then(|s| s.parent.clone())),
+            program: program_name(&cmd[0]),
+            private,
+            direct_agent,
+            screen_prompt: None,
             cwd: cwd_store,
             run: RunState::Running,
             status: Status::Working,
             status_source: "start",
-            agent: None,
-            agent_session: None,
+            agent: direct_agent.map(detect::AgentKind::as_str),
+            agent_session: saved.and_then(|s| s.agent_session.clone()),
             restored: false,
             unread: false,
             exit_code: None,
@@ -791,12 +827,12 @@ impl Daemon {
             last_user_input: None,
             last_hook: None,
             last_submit: None,
-            last_scan: Instant::now() - Duration::from_secs(2),
         };
         let info = session_json(&session);
         self.sessions.insert(name.clone(), session);
-        self.state_dirty = true;
-        self.persist_now();
+        if !private {
+            self.persist_now();
+        }
         let mut ev = proto::event("session_started");
         ev.set("name", json::s(&name));
         if let Some(p) = parent {
@@ -811,7 +847,7 @@ impl Daemon {
     fn alloc_name(&mut self) -> String {
         loop {
             let name = format!("s{}", self.next_auto);
-            self.next_auto += 1;
+            self.next_auto = self.next_auto.checked_add(1).unwrap_or(1);
             if !self.sessions.contains_key(&name) {
                 return name;
             }
@@ -819,12 +855,9 @@ impl Daemon {
     }
 
     fn op_list(&mut self, fd: RawFd, id: i64) {
-        let mut names: Vec<_> = self.sessions.keys().cloned().collect();
-        names.sort();
-        let mut arr = Vec::new();
-        for name in names {
-            arr.push(session_json(&self.sessions[&name]));
-        }
+        let mut sessions: Vec<_> = self.sessions.values().collect();
+        sessions.sort_unstable_by_key(|s| &s.name);
+        let arr = sessions.into_iter().map(session_json).collect();
         let mut resp = proto::ok(id);
         resp.set("sessions", Value::Array(arr));
         self.reply(fd, resp);
@@ -1438,14 +1471,14 @@ impl Daemon {
                     _ => None,
                 };
                 if let (Some(agent), Some(s)) = (agent, self.sessions.get_mut(session)) {
-                    self.state_dirty |= s.agent != Some(agent);
+                    self.state_dirty |= !s.private && s.agent != Some(agent);
                     s.agent = Some(agent);
                 }
             }
             if let Some(id) = req.get("agent_session").and_then(Value::as_str) {
                 if persist::safe_session_id(id) {
                     if let Some(s) = self.sessions.get_mut(session) {
-                        if s.agent_session.as_deref() != Some(id) {
+                        if !s.private && s.agent_session.as_deref() != Some(id) {
                             s.agent_session = Some(id.to_string());
                             self.state_dirty = true;
                         }
@@ -1579,54 +1612,55 @@ impl Daemon {
 
     fn refresh_agent_status(&mut self) {
         let now = Instant::now();
-        let names: Vec<String> = self.sessions.keys().cloned().collect();
-        for name in names {
-            let snapshot = {
-                let Some(s) = self.sessions.get(&name) else {
-                    continue;
-                };
-                if s.run != RunState::Running {
-                    continue;
-                }
-                if now.duration_since(s.last_scan) < Duration::from_millis(500) {
-                    continue;
-                }
-                (
-                    s.pid,
-                    s.cmd.clone(),
-                    s.last_hook,
-                    s.last_output,
-                    s.term.plain_text(),
-                    s.status,
-                )
-            };
-            if let Some(s) = self.sessions.get_mut(&name) {
-                s.last_scan = now;
-            }
-            let (pid, cmd, last_hook, last_output, screen, current) = snapshot;
-            let agent = detect::detect_agent(pid, &cmd);
-            if let Some(s) = self.sessions.get_mut(&name) {
-                if let Some(agent) = agent {
-                    self.state_dirty |= s.agent != Some(agent.as_str());
-                    s.agent = Some(agent.as_str());
-                }
-            }
-            let Some(_agent) = agent else {
-                continue;
-            };
-            if last_hook
-                .map(|at| now.duration_since(at) < Duration::from_secs(20))
-                .unwrap_or(false)
+        if now.duration_since(self.last_scan) < Duration::from_millis(500) {
+            return;
+        }
+        let previous = self.last_scan;
+        self.last_scan = now;
+        self.scan = detect::Scan::default();
+        // Quiet shells can still start a child without producing any output.
+        // Probe them together at the slower screen checkpoint cadence.
+        let probe_idle = now.duration_since(self.last_idle_probe) >= Duration::from_secs(5);
+        if probe_idle {
+            self.last_idle_probe = now;
+        }
+        let mut updates = Vec::new();
+        for s in self.sessions.values_mut() {
+            if s.run != RunState::Running
+                || s.last_hook
+                    .is_some_and(|at| now.duration_since(at) < Duration::from_secs(20))
             {
                 continue;
             }
-            let recent = now.duration_since(last_output) < Duration::from_secs(6);
-            let next = detect::fallback_status(recent, &screen);
-            if let Some(status) = Status::parse(next) {
-                if status != current {
-                    self.apply_status(&name, status, "fallback");
+            let idle_at = s.last_output + Duration::from_secs(6);
+            let hook_expired = s.last_hook.take().is_some();
+            let needs_probe = probe_idle
+                || hook_expired
+                || s.last_output > previous
+                || s.last_user_input.is_some_and(|at| at > previous)
+                || !s.status_waiters.is_empty()
+                || !s.pending_input.is_empty()
+                || (s.agent.is_some() && previous < idle_at && now >= idle_at);
+            if s.direct_agent.is_none() && !needs_probe {
+                continue;
+            }
+            let Some(agent) = s.direct_agent.or_else(|| self.scan.find(s.pid)) else {
+                continue;
+            };
+            self.state_dirty |= !s.private && s.agent != Some(agent.as_str());
+            s.agent = Some(agent.as_str());
+            let needs_user = *s
+                .screen_prompt
+                .get_or_insert_with(|| detect::screen_needs_user(&s.term.plain_text()));
+            let recent = now < idle_at;
+            if let Some(next) = Status::parse(detect::fallback_status(recent, needs_user)) {
+                if next != s.status {
+                    updates.push((s.name.clone(), next));
                 }
             }
+        }
+        for (name, status) in updates {
+            self.apply_status(&name, status, "fallback");
         }
     }
 
@@ -1784,11 +1818,7 @@ impl Daemon {
             match n.cmp(&0) {
                 std::cmp::Ordering::Greater => {
                     budget = budget.saturating_sub(n as usize);
-                    let data = buf[..n as usize].to_vec();
-                    if let Some(s) = self.sessions.get_mut(name) {
-                        s.last_output = Instant::now();
-                    }
-                    self.deliver_pty_out(name, &data);
+                    self.deliver_pty_out(name, &buf[..n as usize]);
                 }
                 std::cmp::Ordering::Equal => {
                     self.pty_eof(name);
@@ -1814,8 +1844,10 @@ impl Daemon {
             let Some(s) = self.sessions.get_mut(name) else {
                 return;
             };
+            s.last_output = Instant::now();
             s.scrollback.push(data);
             s.term.feed(data);
+            s.screen_prompt = None;
             let replies = s.term.take_replies();
             (
                 s.attach_fd,
@@ -1851,7 +1883,10 @@ impl Daemon {
 
     fn resize_session(&mut self, name: &str, rows: u16, cols: u16) {
         if let Some(s) = self.sessions.get_mut(name) {
-            self.state_dirty |= (s.rows, s.cols) != (rows, cols);
+            if (s.rows, s.cols) != (rows, cols) {
+                self.state_dirty |= !s.private;
+                s.screen_prompt = None;
+            }
             s.rows = rows;
             s.cols = cols;
             s.term.resize(cols, rows);
@@ -1973,7 +2008,12 @@ impl Daemon {
 
     fn expire_waiters(&mut self) {
         let now = Instant::now();
-        let names: Vec<String> = self.sessions.keys().cloned().collect();
+        let names: Vec<_> = self
+            .sessions
+            .values()
+            .filter(|s| !s.waiters.is_empty() || !s.status_waiters.is_empty())
+            .map(|s| s.name.clone())
+            .collect();
         for name in names {
             let expired: Vec<Waiter> = {
                 let Some(s) = self.sessions.get_mut(&name) else {
@@ -2112,7 +2152,15 @@ impl Daemon {
         }
     }
 
-    fn reply(&mut self, fd: RawFd, value: Value) {
+    fn reply(&mut self, fd: RawFd, mut value: Value) {
+        if let Some(error) = &self.save_error {
+            value.set("state_warning", json::s(error));
+        } else if self.recovered {
+            value.set(
+                "state_warning",
+                json::s("recovered session metadata from recovery.json"),
+            );
+        }
         self.queue_json(fd, proto::KIND_RESP, &value);
     }
 
@@ -2225,7 +2273,13 @@ impl Daemon {
             .values_mut()
             .filter(|s| s.run == RunState::Running)
         {
-            self.state_dirty |= s.last_output > self.last_persist;
+            if s.private {
+                continue;
+            }
+            self.state_dirty |= self.save_screen && s.last_output > self.last_persist;
+            if s.agent.is_none() {
+                continue;
+            }
             if let Some(cwd) = live_cwd(s.pid) {
                 if s.cwd.as_ref() != Some(&cwd) {
                     s.cwd = Some(cwd);
@@ -2242,60 +2296,67 @@ impl Daemon {
 
     fn persist_now(&mut self) {
         let mut root = json::Value::obj();
-        root.set("version", json::n(1));
-        root.set("layout", self.layout.clone());
-        let mut sessions = Vec::new();
-        let mut names: Vec<String> = self.sessions.keys().cloned().collect();
-        names.sort();
-        for name in names {
-            let Some(s) = self.sessions.get(&name) else {
-                continue;
-            };
+        root.set("version", json::n(2));
+        let keep = |name: &str| self.sessions.get(name).is_some_and(|s| !s.private);
+        root.set("layout", layout::saved_layout(&self.layout, keep));
+        let mut visible: Vec<_> = self.sessions.values().filter(|s| !s.private).collect();
+        if visible.is_empty()
+            && matches!(persist::state_path(&self.home).try_exists(), Ok(false))
+            && matches!(persist::recovery_path(&self.home).try_exists(), Ok(false))
+        {
+            self.last_persist = Instant::now();
+            self.state_dirty = false;
+            self.save_error = None;
+            return;
+        }
+        visible.sort_unstable_by_key(|s| &s.name);
+        let mut sessions = Vec::with_capacity(visible.len());
+        let mut metadata = self.save_screen.then(|| Vec::with_capacity(visible.len()));
+        for s in visible {
             let mut item = json::Value::obj();
             item.set("name", json::s(&s.name));
-            item.set(
-                "cmd",
-                json::Value::Array(s.cmd.iter().map(|c| json::s(c)).collect()),
-            );
-            match &s.cwd {
-                Some(cwd) => item.set("cwd", json::s(cwd)),
-                None => item.set("cwd", json::Value::Null),
+            item.set("program", json::s(&s.program));
+            if let Some(parent) = s.parent.as_deref().filter(|p| keep(p)) {
+                item.set("parent", json::s(parent));
             }
-            match &s.parent {
-                Some(parent) => item.set("parent", json::s(parent)),
-                None => item.set("parent", json::Value::Null),
-            }
-            match s.agent {
-                Some(agent) => item.set("agent", json::s(agent)),
-                None => item.set("agent", json::Value::Null),
-            }
-            match &s.agent_session {
-                Some(id) => item.set("agent_session", json::s(id)),
-                None => item.set("agent_session", json::Value::Null),
+            if let Some(agent) = s.agent {
+                item.set("agent", json::s(agent));
+                if let Some(cwd) = &s.cwd {
+                    item.set("cwd", json::s(cwd));
+                }
+                if let Some(id) = &s.agent_session {
+                    item.set("agent_session", json::s(id));
+                }
             }
             item.set("cols", json::n(s.cols as i64));
             item.set("rows", json::n(s.rows as i64));
-            let mut screen = s.term.plain_text();
-            if screen.len() > 16 * 1024 {
-                let mut start = screen.len() - 16 * 1024;
-                while start < screen.len() && !screen.is_char_boundary(start) {
+            if let Some(copy) = &mut metadata {
+                copy.push(item.clone());
+                let screen = s.term.plain_text();
+                let mut start = screen.len().saturating_sub(16 * 1024);
+                while !screen.is_char_boundary(start) {
                     start += 1;
                 }
-                screen = screen[start..].to_string();
+                item.set("screen", json::s(&screen[start..]));
             }
-            item.set("screen", json::s(&screen));
             sessions.push(item);
         }
         root.set("sessions", json::Value::Array(sessions));
         // Retry a failed save on the next checkpoint, not on every poll event.
-        self.state_dirty = persist::save_state(&self.home, &root).is_err();
+        let error = persist::save_state(&self.home, root, metadata)
+            .err()
+            .map(|e| format!("session state not saved: {e}"));
+        if error != self.save_error {
+            if let Some(warning) = &error {
+                eprintln!("namvan: {warning}");
+            }
+            self.save_error = error;
+        }
+        self.state_dirty = self.save_error.is_some();
         self.last_persist = Instant::now();
     }
 
-    fn restore_state(&mut self) {
-        let Some(root) = persist::load_state(&self.home) else {
-            return;
-        };
+    fn restore_state(&mut self, root: &Value) {
         if let Some(layout) = root.get("layout") {
             if layout.is_null() || layout::Layout::from_value(layout).is_some() {
                 self.layout = layout.clone();
@@ -2311,17 +2372,12 @@ impl Daemon {
             if !paths::valid_name(name) || self.sessions.contains_key(name) {
                 continue;
             }
-            let mut cmd = Vec::new();
-            if let Some(parts) = item.get("cmd").and_then(json::Value::as_array) {
-                for part in parts {
-                    if let Some(text) = part.as_str() {
-                        cmd.push(text.to_string());
-                    }
-                }
-            }
-            if cmd.is_empty() {
-                cmd.push("sh".into());
-            }
+            let program = item
+                .get("program")
+                .or_else(|| item.get("cmd")?.as_array()?.first())
+                .and_then(Value::as_str)
+                .map(program_name)
+                .unwrap_or_else(|| "sh".into());
             let cwd = item
                 .get("cwd")
                 .and_then(json::Value::as_str)
@@ -2352,7 +2408,11 @@ impl Daemon {
                 .unwrap_or(24)
                 .clamp(1, 200) as u16;
             let mut term = Term::new(cols, rows, scrollback_lines(), scrollback_line_bytes());
-            if let Some(screen) = item.get("screen").and_then(json::Value::as_str) {
+            if let Some(screen) = item
+                .get("screen")
+                .and_then(json::Value::as_str)
+                .filter(|_| self.save_screen && !self.recovered)
+            {
                 // plain_text ends every row with a newline. Feeding that last
                 // newline would scroll the first line off a full screen.
                 let text = screen.trim_end_matches('\n').replace('\n', "\r\n");
@@ -2364,7 +2424,10 @@ impl Daemon {
                 pid: 0,
                 master: -1,
                 parent,
-                cmd,
+                program,
+                private: false,
+                direct_agent: None,
+                screen_prompt: None,
                 cwd,
                 run: RunState::Exited,
                 status: Status::Done,
@@ -2394,10 +2457,13 @@ impl Daemon {
                 last_user_input: None,
                 last_hook: None,
                 last_submit: None,
-                last_scan: Instant::now(),
             };
-            if let Some(n) = name.strip_prefix('s').and_then(|n| n.parse::<u64>().ok()) {
-                self.next_auto = self.next_auto.max(n + 1);
+            if let Some(n) = name
+                .strip_prefix('s')
+                .and_then(|n| n.parse::<u64>().ok())
+                .and_then(|n| n.checked_add(1))
+            {
+                self.next_auto = self.next_auto.max(n);
             }
             self.sessions.insert(name.to_string(), session);
         }
@@ -2464,9 +2530,7 @@ impl Daemon {
                 return;
             }
         };
-        // Drop the placeholder, then start the constructed resume command.
-        // The original argv is not reused, so saved flags are not replayed.
-        self.sessions.remove(&name);
+        // Never replay the original argv or drop the saved record on failure.
         let mut start = json::Value::obj();
         start.set("name", json::s(&name));
         start.set(
@@ -2478,68 +2542,16 @@ impl Daemon {
         }
         start.set("cols", json::n(cols as i64));
         start.set("rows", json::n(rows as i64));
-        self.op_start(fd, id, &start);
-        if !self.sessions.contains_key(&name) {
-            // Spawn failed. Put a restored placeholder back by reloading state
-            // only if the start reply already went out as an error. Recreate
-            // the exited record so the layout still names this session.
-            self.restore_one(&name, &cmd, agent, agent_session);
-        }
+        self.op_start(fd, id, &start, true);
     }
+}
 
-    fn restore_one(
-        &mut self,
-        name: &str,
-        cmd: &[String],
-        agent: Option<&'static str>,
-        agent_session: Option<String>,
-    ) {
-        if self.sessions.contains_key(name) {
-            return;
-        }
-        let cols = 80;
-        let rows = 24;
-        self.sessions.insert(
-            name.to_string(),
-            Session {
-                name: name.to_string(),
-                pid: 0,
-                master: -1,
-                parent: None,
-                cmd: cmd.to_vec(),
-                cwd: None,
-                run: RunState::Exited,
-                status: Status::Done,
-                status_source: "restore",
-                agent,
-                agent_session,
-                restored: true,
-                unread: false,
-                exit_code: None,
-                scrollback: Ring::new(scrollback_bytes()),
-                term: Term::new(cols, rows, scrollback_lines(), scrollback_line_bytes()),
-                mailbox: VecDeque::new(),
-                mailbox_bytes: 0,
-                pty_in: VecDeque::new(),
-                pending_input: VecDeque::new(),
-                attach_fd: None,
-                followers: Vec::new(),
-                watchers: Vec::new(),
-                waiters: Vec::new(),
-                status_waiters: Vec::new(),
-                kill_at: None,
-                cols,
-                rows,
-                started: Instant::now(),
-                status_changed: Instant::now(),
-                last_output: Instant::now(),
-                last_user_input: None,
-                last_hook: None,
-                last_submit: None,
-                last_scan: Instant::now(),
-            },
-        );
-    }
+fn program_name(arg: &str) -> String {
+    Path::new(arg)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("program")
+        .to_string()
 }
 
 fn session_json(s: &Session) -> Value {
@@ -2562,20 +2574,18 @@ fn session_json(s: &Session) -> Value {
         Some(p) => v.set("parent", json::s(p)),
         None => v.set("parent", Value::Null),
     }
+    v.set("private", json::b(s.private));
     v.set(
         "cmd",
-        Value::Array(s.cmd.iter().map(|c| json::s(c)).collect()),
+        Value::Array(vec![json::s(if s.private {
+            "[private]"
+        } else {
+            &s.program
+        })]),
     );
     v.set("cols", json::n(s.cols as i64));
     v.set("rows", json::n(s.rows as i64));
-    match &s.cwd {
-        Some(cwd) => v.set("cwd", json::s(cwd)),
-        None => v.set("cwd", Value::Null),
-    }
-    match &s.agent_session {
-        Some(id) => v.set("agent_session", json::s(id)),
-        None => v.set("agent_session", Value::Null),
-    }
+    v.set("has_agent_session", json::b(s.agent_session.is_some()));
     v.set("restored", json::b(s.restored));
     v.set("mailbox", json::n(s.mailbox.len() as i64));
     v.set("unread", json::b(s.unread));
@@ -2597,16 +2607,10 @@ impl Daemon {
         if !data.ends_with(b"\n") && !data.ends_with(b"\r") {
             return;
         }
-        let is_agent = self
-            .sessions
-            .get(name)
-            .map(|s| s.agent.is_some() || detect::detect_agent(s.pid, &s.cmd).is_some())
-            .unwrap_or(false);
-        if !is_agent {
-            return;
-        }
         if let Some(s) = self.sessions.get_mut(name) {
-            s.last_submit = Some(Instant::now());
+            if s.agent.is_some() {
+                s.last_submit = Some(Instant::now());
+            }
         }
     }
 
@@ -2635,16 +2639,18 @@ impl Daemon {
 
     /// Pi submits on carriage return. A trailing newline is Ctrl-J there, which
     /// inserts a line instead of sending the prompt.
-    fn submit_bytes(&self, name: &str, mut data: Vec<u8>) -> Vec<u8> {
-        let is_pi = self
-            .sessions
-            .get(name)
-            .map(|s| {
-                s.agent == Some("pi")
-                    || detect::detect_agent(s.pid, &s.cmd) == Some(detect::AgentKind::Pi)
-            })
-            .unwrap_or(false);
-        if is_pi && data.last() == Some(&b'\n') {
+    fn submit_bytes(&mut self, name: &str, mut data: Vec<u8>) -> Vec<u8> {
+        if !matches!(data.last(), Some(b'\n' | b'\r')) {
+            return data;
+        }
+        let Some(s) = self.sessions.get_mut(name) else {
+            return data;
+        };
+        if s.agent.is_none() {
+            s.agent = self.scan.find(s.pid).map(detect::AgentKind::as_str);
+            self.state_dirty |= !s.private && s.agent.is_some();
+        }
+        if s.agent == Some("pi") && data.last() == Some(&b'\n') {
             let last = data.len() - 1;
             data[last] = b'\r';
         }

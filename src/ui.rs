@@ -8,6 +8,7 @@ use crate::proto::{self, Frame};
 use crate::pty::{self, WinSize};
 use crate::sys;
 use crate::term::{self, Cell, Color, Screen};
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -23,9 +24,10 @@ extern "C" fn on_winch(_: libc::c_int) {
 const PREFIX: u8 = 0x02;
 const SIDEBAR_DEFAULT: u16 = 30;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct SessionItem {
     name: String,
+    private: bool,
     status: String,
     state: String,
     parent: Option<String>,
@@ -169,6 +171,7 @@ struct Ui {
     mode: Mode,
     prompt: Option<Prompt>,
     pending_name: String,
+    pending_private: bool,
     palette: String,
     palette_idx: usize,
     message: String,
@@ -188,7 +191,8 @@ struct Ui {
     dragging_split: bool,
     menu: Option<(u16, u16)>,
     menu_idx: usize,
-    list_fingerprint: String,
+    state_warning: Option<String>,
+    resume_queue: VecDeque<(String, String)>,
     icons_nerd: bool,
     confirm_stop: bool,
     settings_idx: usize,
@@ -227,6 +231,7 @@ impl Ui {
             mode: Mode::Live,
             prompt: None,
             pending_name: String::new(),
+            pending_private: false,
             palette: String::new(),
             palette_idx: 0,
             message: String::new(),
@@ -246,7 +251,8 @@ impl Ui {
             dragging_split: false,
             menu: None,
             menu_idx: 0,
-            list_fingerprint: String::new(),
+            state_warning: None,
+            resume_queue: VecDeque::new(),
             icons_nerd: false,
             confirm_stop: true,
             settings_idx: 0,
@@ -439,10 +445,17 @@ impl Ui {
                 Ok(false)
             }
             Mode::ConfirmResume => {
-                if data == b"y" || data == b"Y" {
-                    self.resume_saved()?;
+                match data {
+                    b"y" | b"Y" => self.resume_next()?,
+                    b"n" | b"N" => {
+                        self.resume_queue.pop_front();
+                    }
+                    b"\x1b" => self.resume_queue.clear(),
+                    _ => return Ok(false),
                 }
-                self.mode = Mode::Live;
+                if self.resume_queue.is_empty() {
+                    self.mode = Mode::Live;
+                }
                 self.dirty = true;
                 Ok(false)
             }
@@ -492,7 +505,8 @@ impl Ui {
             return Ok(());
         }
         match data {
-            b"n" => self.begin_new_session(),
+            b"n" => self.begin_new_session(false),
+            b"p" => self.begin_new_session(true),
             b"j" | b"\x1b[B" => self.move_sel(1)?,
             b"k" | b"\x1b[A" => self.move_sel(-1)?,
             b"r" => self.begin_prompt(PromptKind::Rename, "rename to", ""),
@@ -886,7 +900,7 @@ impl Ui {
                 }
                 self.dirty = true;
             }
-            Some(SideRow::New) => self.begin_new_session(),
+            Some(SideRow::New) => self.begin_new_session(false),
             _ => {}
         }
         Ok(())
@@ -967,9 +981,15 @@ impl Ui {
         }
     }
 
-    fn begin_new_session(&mut self) {
+    fn begin_new_session(&mut self, private: bool) {
+        self.pending_private = private;
         let name = self.suggest_name();
-        self.begin_prompt(PromptKind::NewName, "new session name", &name);
+        let label = if private {
+            "new private session name"
+        } else {
+            "new session name"
+        };
+        self.begin_prompt(PromptKind::NewName, label, &name);
         if let Some(prompt) = self.prompt.as_mut() {
             prompt.replace = true;
         }
@@ -1065,6 +1085,7 @@ impl Ui {
             req.set("name", crate::json::s(self.pending_name.trim()));
         }
         req.set("cmd", Value::Array(parts));
+        req.set("private", crate::json::b(self.pending_private));
         if let Ok(cwd) = std::env::current_dir() {
             req.set("cwd", crate::json::s(&cwd.display().to_string()));
         }
@@ -1222,7 +1243,7 @@ impl Ui {
             .or_else(|| self.sessions.first().map(|s| s.name.clone()))
             .unwrap_or_default();
         if name.is_empty() {
-            self.begin_new_session();
+            self.begin_new_session(false);
             return Ok(());
         }
         self.layout.tabs.push(Tab {
@@ -1239,7 +1260,7 @@ impl Ui {
     fn split_focused(&mut self, dir: SplitDir) -> io::Result<()> {
         self.ensure_layout();
         if self.layout.tabs.is_empty() {
-            self.begin_new_session();
+            self.begin_new_session(false);
             return Ok(());
         }
         let tab = &self.layout.tabs[self.layout.active];
@@ -1381,7 +1402,7 @@ impl Ui {
         self.resume_mode = cfg.resume;
     }
 
-    fn save_prefs(&self) {
+    fn save_prefs(&mut self) {
         let cfg = Config {
             theme: self.theme_name.to_string(),
             icons: if self.icons_nerd { "nerd" } else { "unicode" }.into(),
@@ -1389,47 +1410,43 @@ impl Ui {
             sidebar: self.sidebar_width,
             shell: self.shell.clone(),
             resume: self.resume_mode.clone(),
+            save_screen: Config::load(&self.home).save_screen,
         };
-        let _ = cfg.save(&self.home);
+        if let Err(e) = cfg.save(&self.home) {
+            self.message = format!("settings not saved: {e}");
+        }
     }
 
     fn offer_resume(&mut self) {
         if self.resume_mode == "no" {
             return;
         }
-        let any = self.sessions.iter().any(|s| {
-            s.restored
-                && s.state == "exited"
-                && matches!(s.agent.as_deref(), Some("claude" | "codex" | "pi"))
-        });
-        if any {
+        for s in &self.sessions {
+            if let Some(agent) = &s.agent {
+                if s.restored && s.state == "exited" {
+                    self.resume_queue.push_back((s.name.clone(), agent.clone()));
+                }
+            }
+        }
+        if !self.resume_queue.is_empty() {
             self.mode = Mode::ConfirmResume;
-            self.message = "resume saved agent conversations? y/n".into();
         }
     }
 
-    fn resume_saved(&mut self) -> io::Result<()> {
-        let names: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                s.restored
-                    && s.state == "exited"
-                    && matches!(s.agent.as_deref(), Some("claude" | "codex" | "pi"))
-            })
-            .map(|s| s.name.clone())
-            .collect();
-        for name in names {
-            let mut req = proto::req(0, "resume");
-            req.set("name", crate::json::s(&name));
-            let resp = self.control.request(req)?;
-            if let Err(e) = client::expect_ok(&resp) {
-                self.message = e;
-            }
+    fn resume_next(&mut self) -> io::Result<()> {
+        let Some((name, _)) = self.resume_queue.pop_front() else {
+            return Ok(());
+        };
+        let mut req = proto::req(0, "resume");
+        req.set("name", crate::json::s(&name));
+        let resp = self.control.request(req)?;
+        if let Err(e) = client::expect_ok(&resp) {
+            self.message = format!("{name}: {e}");
+            return Ok(());
         }
-        self.refresh_sessions()?;
-        self.sync_panes()?;
-        Ok(())
+        // The old watch belonged to the exited placeholder, not the new PTY.
+        self.panes.retain(|pane| pane.session != name);
+        self.refresh_sessions()
     }
 
     fn load_layout(&mut self) -> io::Result<()> {
@@ -1498,6 +1515,10 @@ impl Ui {
         if let Some(items) = resp.get("sessions").and_then(Value::as_array) {
             for item in items {
                 sessions.push(SessionItem {
+                    private: item
+                        .get("private")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     name: item
                         .get("name")
                         .and_then(Value::as_str)
@@ -1534,20 +1555,12 @@ impl Ui {
                 });
             }
         }
-        let fingerprint = sessions
-            .iter()
-            .map(|s| {
-                format!(
-                    "{}:{}:{}:{}:{}",
-                    s.name, s.status, s.state, s.unread, s.status_secs
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-        if fingerprint != self.list_fingerprint {
-            self.list_fingerprint = fingerprint;
-            self.dirty = true;
-        }
+        let warning = resp
+            .get("state_warning")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.dirty |= sessions != self.sessions || warning != self.state_warning;
+        self.state_warning = warning;
         let current = self.sessions.get(self.selected).map(|s| s.name.clone());
         self.sessions = sessions;
         if let Some(name) = current {
@@ -2336,6 +2349,7 @@ impl Ui {
         for (i, pane) in self.panes.iter().enumerate() {
             let session = self.sessions.iter().find(|s| s.name == pane.session);
             let title = match session {
+                Some(s) if s.private => format!("private · {} · {}", s.name, self.status_word(s)),
                 Some(session) => {
                     let status = self.status_word(session);
                     if let Some(parent) = &session.parent {
@@ -2490,6 +2504,8 @@ impl Ui {
         );
         let middle = if !self.message.is_empty() && self.message != "detach" {
             self.message.clone()
+        } else if let Some(warning) = &self.state_warning {
+            warning.clone()
         } else if self.mode == Mode::Prefix {
             "n new   j/k switch   c tab   % |   \" -   o pane   w close   ? help   d detach".into()
         } else if self.mode == Mode::Scroll {
@@ -2691,24 +2707,33 @@ impl Ui {
     }
 
     fn draw_resume(&self, out: &mut Vec<u8>, rows: u16, cols: u16) {
+        let Some((name, agent)) = self.resume_queue.front() else {
+            return;
+        };
         let lines = [
             DialogLine {
-                text: "resume saved agent conversations?".into(),
+                text: format!("Resume {agent} session?"),
                 selected: false,
                 color: None,
             },
             DialogLine {
-                text: "y resumes saved agents. n leaves them closed.".into(),
-                selected: false,
-                color: Some(self.theme.muted),
+                text: name.clone(),
+                selected: true,
+                color: None,
             },
             DialogLine {
-                text: "Other saved commands are not rerun.".into(),
+                text: format!(
+                    "{} remaining. Skipped sessions stay saved.",
+                    self.resume_queue.len()
+                ),
                 selected: false,
                 color: Some(self.theme.muted),
             },
         ];
-        let width = 52u16.min(cols.saturating_sub(4)).max(24);
+        let width = (name.len() as u16 + 4)
+            .max(52)
+            .min(cols.saturating_sub(4))
+            .max(24);
         let left = cols.saturating_sub(width) / 2 + 1;
         let top = rows.saturating_sub(lines.len() as u16 + 4) / 2 + 1;
         self.draw_dialog(
@@ -2718,7 +2743,7 @@ impl Ui {
             width,
             "resume",
             &lines,
-            "y resume    n leave closed",
+            "y resume    n skip    Esc skip rest",
         );
     }
 
@@ -2905,6 +2930,7 @@ fn help_lines() -> Vec<(&'static str, bool)> {
     vec![
         ("Sessions", true),
         ("Ctrl-B n        new session", false),
+        ("Ctrl-B p        new private session", false),
         ("Ctrl-B r        rename", false),
         ("Ctrl-B x        stop", false),
         ("Ctrl-B X        close an exited session", false),
@@ -2931,6 +2957,7 @@ fn help_lines() -> Vec<(&'static str, bool)> {
 fn shortcut_label(key: u8) -> &'static str {
     match key {
         b'n' => "Ctrl-B n",
+        b'p' => "Ctrl-B p",
         b'j' => "Ctrl-B j",
         b'k' => "Ctrl-B k",
         b'r' => "Ctrl-B r",
@@ -3238,6 +3265,7 @@ fn translate_keys(data: &[u8], app_cursor: bool) -> Vec<u8> {
 fn palette_commands() -> Vec<(u8, &'static str)> {
     vec![
         (b'n', "new session"),
+        (b'p', "new private session"),
         (b'j', "next session"),
         (b'k', "previous session"),
         (b'r', "rename session"),

@@ -1,7 +1,8 @@
 //! Process-tree and screen fallback when an agent has not reported through a hook.
 
 use super::{claude, codex, pi};
-use std::collections::{HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(not(target_os = "linux"))]
@@ -24,55 +25,65 @@ impl AgentKind {
     }
 }
 
-/// Return the agent running in this session, if the session command or a
-/// descendant process looks like Claude Code, Codex, or pi.
-pub fn detect_agent(session_pid: i32, cmd: &[String]) -> Option<AgentKind> {
-    if let Some(kind) = kind_from_cmd(cmd) {
-        return Some(kind);
+/// Lazy and scoped to one sweep: sessions share a single process listing.
+/// Only the agent type and its ancestors survive parsing, never command lines.
+#[derive(Default)]
+pub struct Scan(OnceCell<HashMap<i32, AgentKind>>);
+
+impl Scan {
+    pub fn find(&self, pid: i32) -> Option<AgentKind> {
+        self.0
+            .get_or_init(|| agent_ancestors(&process_table()))
+            .get(&pid)
+            .copied()
     }
-    let table = process_table();
-    let mut stack = vec![session_pid];
-    let mut seen = HashSet::new();
-    while let Some(pid) = stack.pop() {
-        if !seen.insert(pid) {
-            continue;
-        }
-        if let Some(info) = table.get(&pid) {
-            if let Some(kind) = kind_from_text(&info.command) {
-                return Some(kind);
-            }
-            for (child, child_info) in &table {
-                if child_info.ppid == pid {
-                    stack.push(*child);
-                }
-            }
-        }
-    }
-    None
 }
 
-fn kind_from_cmd(cmd: &[String]) -> Option<AgentKind> {
+fn agent_ancestors(table: &HashMap<i32, ProcInfo>) -> HashMap<i32, AgentKind> {
+    let mut kinds = HashMap::new();
+    for (&pid, info) in table {
+        if let Some(kind) = info.agent {
+            kinds.insert(pid, kind);
+        }
+    }
+    for info in table.values() {
+        let Some(kind) = info.agent else { continue };
+        let mut parent = info.ppid;
+        while parent > 0 && !kinds.contains_key(&parent) {
+            let Some(ancestor) = table.get(&parent) else {
+                break;
+            };
+            kinds.insert(parent, kind);
+            parent = ancestor.ppid;
+        }
+    }
+    kinds
+}
+
+pub fn kind_from_cmd(cmd: &[String]) -> Option<AgentKind> {
     cmd.iter().find_map(|part| kind_from_text(part))
 }
 
 fn kind_from_text(text: &str) -> Option<AgentKind> {
-    for token in text.split_whitespace() {
-        if claude::looks_like_process(token) {
-            return Some(AgentKind::Claude);
-        }
-        if codex::looks_like_process(token) {
-            return Some(AgentKind::Codex);
-        }
-        if pi::looks_like_process(token) {
-            return Some(AgentKind::Pi);
-        }
+    text.split_whitespace().find_map(kind_from_token)
+}
+
+fn kind_from_token(token: &str) -> Option<AgentKind> {
+    if claude::looks_like_process(token) {
+        return Some(AgentKind::Claude);
+    }
+    if codex::looks_like_process(token) {
+        return Some(AgentKind::Codex);
+    }
+    if pi::looks_like_process(token) {
+        return Some(AgentKind::Pi);
     }
     None
 }
 
 struct ProcInfo {
     ppid: i32,
-    command: String,
+    agent: Option<AgentKind>,
 }
 
 fn process_table() -> HashMap<i32, ProcInfo> {
@@ -108,7 +119,13 @@ fn linux_table() -> HashMap<i32, ProcInfo> {
         } else {
             String::from_utf8_lossy(&cmdline).replace('\0', " ")
         };
-        out.insert(pid, ProcInfo { ppid, command });
+        out.insert(
+            pid,
+            ProcInfo {
+                ppid,
+                agent: kind_from_text(&command),
+            },
+        );
     }
     out
 }
@@ -138,8 +155,8 @@ fn ps_table() -> HashMap<i32, ProcInfo> {
         let Some(ppid) = parts.next().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let command = parts.collect::<Vec<_>>().join(" ");
-        out.insert(pid, ProcInfo { ppid, command });
+        let agent = parts.find_map(kind_from_token);
+        out.insert(pid, ProcInfo { ppid, agent });
     }
     out
 }
@@ -171,8 +188,8 @@ pub fn screen_needs_user(screen: &str) -> bool {
 }
 
 /// Fallback status from recent terminal activity and the visible screen.
-pub fn fallback_status(recent_output: bool, screen: &str) -> &'static str {
-    if screen_needs_user(screen) {
+pub fn fallback_status(recent_output: bool, needs_user: bool) -> &'static str {
+    if needs_user {
         "waiting"
     } else if recent_output {
         "working"
@@ -188,42 +205,85 @@ mod tests {
     #[test]
     fn detects_agent_names_in_commands() {
         assert_eq!(
-            detect_agent(1, &["claude".into(), "--resume".into()]),
+            kind_from_cmd(&["claude".into(), "--resume".into()]),
             Some(AgentKind::Claude)
         );
         assert_eq!(
-            detect_agent(1, &["/usr/local/bin/codex".into()]),
+            kind_from_cmd(&["/usr/local/bin/codex".into()]),
             Some(AgentKind::Codex)
         );
         assert_eq!(
-            detect_agent(1, &["pi".into(), "--session".into(), "abc".into()]),
+            kind_from_cmd(&["pi".into(), "--session".into(), "abc".into()]),
             Some(AgentKind::Pi)
         );
         assert_eq!(
-            detect_agent(
-                1,
-                &[
-                    "node".into(),
-                    "/opt/pi-coding-agent/dist/bundle/cli.js".into()
-                ]
-            ),
+            kind_from_cmd(&[
+                "node".into(),
+                "/opt/pi-coding-agent/dist/bundle/cli.js".into()
+            ]),
             Some(AgentKind::Pi)
         );
-        // A pid that is not running, so the process-tree walk cannot see
-        // unrelated Claude or Codex processes on the machine.
-        assert_eq!(detect_agent(999_999, &["sh".into()]), None);
+        assert_eq!(kind_from_cmd(&["sh".into()]), None);
+    }
+
+    #[test]
+    fn one_scan_covers_siblings_without_crossing_session_trees() {
+        let table = HashMap::from([
+            (
+                10,
+                ProcInfo {
+                    ppid: 1,
+                    agent: None,
+                },
+            ),
+            (
+                11,
+                ProcInfo {
+                    ppid: 10,
+                    agent: None,
+                },
+            ),
+            (
+                12,
+                ProcInfo {
+                    ppid: 11,
+                    agent: Some(AgentKind::Pi),
+                },
+            ),
+            (
+                20,
+                ProcInfo {
+                    ppid: 1,
+                    agent: Some(AgentKind::Codex),
+                },
+            ),
+            (
+                30,
+                ProcInfo {
+                    ppid: 1,
+                    agent: None,
+                },
+            ),
+        ]);
+        let scan = Scan(OnceCell::from(agent_ancestors(&table)));
+        assert_eq!(scan.find(10), Some(AgentKind::Pi));
+        assert_eq!(scan.find(20), Some(AgentKind::Codex));
+        assert_eq!(scan.find(30), None);
     }
 
     #[test]
     fn fallback_prefers_a_permission_prompt() {
         assert_eq!(
-            fallback_status(true, "Do you want to proceed?\n1. Yes\n"),
+            fallback_status(true, screen_needs_user("Do you want to proceed?\n1. Yes\n")),
             "waiting"
         );
-        assert_eq!(fallback_status(true, "compiling\n"), "working");
-        assert_eq!(fallback_status(false, "ready\n"), "idle");
+        assert_eq!(fallback_status(true, false), "working");
+        assert_eq!(fallback_status(false, false), "idle");
         let mut screen = String::from("Do you want to proceed?\n");
         screen.push_str(&"\n".repeat(20));
-        assert_eq!(fallback_status(false, &screen), "waiting");
+        assert_eq!(
+            fallback_status(false, screen_needs_user(&screen)),
+            "waiting"
+        );
     }
 }

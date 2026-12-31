@@ -13,6 +13,7 @@ _namvan() {
   fi
   case "${COMP_WORDS[1]}" in
     daemon) COMPREPLY=( $(compgen -W "start stop status" -- "${cur}") ) ;;
+    start) COMPREPLY=( $(compgen -W "--private --name --parent --no-parent --cwd --cols --rows" -- "${cur}") ) ;;
     agents) COMPREPLY=( $(compgen -W "setup status uninstall" -- "${cur}") ) ;;
     guide) COMPREPLY=( $(compgen -W "install uninstall" -- "${cur}") ) ;;
     font) COMPREPLY=( $(compgen -W "install" -- "${cur}") ) ;;
@@ -61,6 +62,7 @@ _namvan() {
   fi
   case "${words[2]}" in
     daemon) _values 'daemon' start stop status ;;
+    start) _values 'options' --private --name --parent --no-parent --cwd --cols --rows ;;
     agents) _values 'agents' setup status uninstall ;;
     guide) _values 'guide' install uninstall ;;
     completions) _values 'shell' bash zsh ;;

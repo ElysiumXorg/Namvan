@@ -53,20 +53,23 @@ pub fn run(home: &Path) -> i32 {
         "ok config theme={} icons={} resume={}",
         cfg.theme, cfg.icons, cfg.resume
     ));
-    if persist::state_path(home).exists() {
-        if persist::load_state(home).is_some() {
-            lines.push("ok saved state".into());
-        } else {
+    match persist::load_state(home) {
+        Ok(Some(saved)) if saved.recovered => lines
+            .push("warning state.json unavailable; recovery.json contains usable metadata".into()),
+        Ok(Some(_)) => lines.push("ok saved state".into()),
+        Ok(None) => lines.push("ok no saved state yet".into()),
+        Err(e) => {
             failed += 1;
-            lines.push("fail saved state is not valid JSON".into());
+            lines.push(format!("fail saved state ({:?}): preserve state.json and recovery.json, then restore a valid copy before restarting", e.kind()));
         }
-    } else {
-        lines.push("ok no saved state yet".into());
     }
 
     if client::daemon_running(home) {
         match Conn::connect(home).and_then(|mut c| c.request(proto::req(0, "ping"))) {
             Ok(resp) => {
+                if let Some(warning) = resp.get("state_warning").and_then(|v| v.as_str()) {
+                    lines.push(format!("warning {warning}"));
+                }
                 let version = resp.get("version").and_then(|v| v.as_str()).unwrap_or("");
                 let pid = resp.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
                 if version == env!("CARGO_PKG_VERSION") {

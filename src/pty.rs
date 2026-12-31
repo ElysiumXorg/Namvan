@@ -2,9 +2,10 @@
 
 use crate::sys::{self, cvt};
 use std::ffi::CString;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug)]
@@ -18,17 +19,19 @@ pub struct Spawned {
     pub pid: libc::pid_t,
 }
 
-pub fn open_pty(size: WinSize) -> io::Result<(RawFd, RawFd)> {
+fn open_pty(size: WinSize) -> io::Result<(OwnedFd, OwnedFd)> {
     let master = cvt(unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) })?;
-    sys::set_cloexec(master)?;
-    cvt(unsafe { libc::grantpt(master) })?;
-    cvt(unsafe { libc::unlockpt(master) })?;
-    let name = ptsname(master)?;
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    sys::set_cloexec(master.as_raw_fd())?;
+    cvt(unsafe { libc::grantpt(master.as_raw_fd()) })?;
+    cvt(unsafe { libc::unlockpt(master.as_raw_fd()) })?;
+    let name = ptsname(master.as_raw_fd())?;
     let cname =
         CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pty name"))?;
     let slave = cvt(unsafe { libc::open(cname.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) })?;
-    sys::set_cloexec(slave)?;
-    set_winsize(master, size)?;
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    sys::set_cloexec(slave.as_raw_fd())?;
+    set_winsize(master.as_raw_fd(), size)?;
     Ok((master, slave))
 }
 
@@ -92,9 +95,6 @@ pub fn spawn(spec: SpawnSpec<'_>) -> io::Result<Spawned> {
     if spec.cmd.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
     }
-    let (master, slave) = open_pty(spec.size)?;
-    sys::set_nonblocking(master)?;
-
     let env_store = build_env(spec.env)?;
     let program = resolve_program(&spec.cmd[0], &env_store)?;
     let argv_c: Vec<CString> = spec
@@ -119,26 +119,43 @@ pub fn spawn(spec: SpawnSpec<'_>) -> io::Result<Spawned> {
     let mut envp: Vec<*const libc::c_char> = env_store.iter().map(|s| s.as_ptr()).collect();
     envp.push(std::ptr::null());
 
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        let err = sys::last_os_error();
-        sys::close_fd(master);
-        sys::close_fd(slave);
-        return Err(err);
-    }
+    let (master, slave) = open_pty(spec.size)?;
+    sys::set_nonblocking(master.as_raw_fd())?;
+    // EOF means exec succeeded. Report setup errors before the daemon replaces
+    // a restored session, not as a successful launch followed by exit 127.
+    let (mut reader, writer) = UnixStream::pair()?;
+    let report = writer.as_raw_fd();
+    sys::set_cloexec(report)?;
+    let pid = cvt(unsafe { libc::fork() })?;
     if pid == 0 {
         child_exec(
-            master,
-            slave,
+            master.as_raw_fd(),
+            slave.as_raw_fd(),
             program.as_ptr(),
             &argv,
             envp.as_ptr(),
             cwd_c.as_ref(),
+            report,
         );
     }
-
-    sys::close_fd(slave);
-    Ok(Spawned { master, pid })
+    drop(writer);
+    drop(slave);
+    let mut failure = Vec::new();
+    reader.read_to_end(&mut failure)?;
+    if !failure.is_empty() {
+        unsafe {
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        let errno = failure
+            .try_into()
+            .map(i32::from_ne_bytes)
+            .unwrap_or(libc::EIO);
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    Ok(Spawned {
+        master: master.into_raw_fd(),
+        pid,
+    })
 }
 
 fn child_exec(
@@ -148,33 +165,41 @@ fn child_exec(
     argv: &[*const libc::c_char],
     envp: *const *const libc::c_char,
     cwd: Option<&CString>,
+    report: RawFd,
 ) -> ! {
     unsafe {
         libc::close(master);
-        if libc::setsid() < 0 {
-            libc::_exit(127);
+        if libc::setsid() < 0
+            || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0
+            || libc::dup2(slave, 0) < 0
+            || libc::dup2(slave, 1) < 0
+            || libc::dup2(slave, 2) < 0
+        {
+            child_failed(report);
         }
-        if libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
-            libc::_exit(127);
-        }
-        if libc::dup2(slave, 0) < 0 || libc::dup2(slave, 1) < 0 || libc::dup2(slave, 2) < 0 {
-            libc::_exit(127);
-        }
-        if slave > 2 {
-            libc::close(slave);
-        }
-        close_from(3);
+        close_from(3, report);
         if let Some(dir) = cwd {
             if libc::chdir(dir.as_ptr()) < 0 {
-                libc::_exit(127);
+                child_failed(report);
             }
         }
         libc::execve(program, argv.as_ptr(), envp);
+        child_failed(report);
+    }
+}
+
+fn child_failed(report: RawFd) -> ! {
+    let errno = sys::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+        .to_ne_bytes();
+    unsafe {
+        libc::write(report, errno.as_ptr().cast(), errno.len());
         libc::_exit(127);
     }
 }
 
-fn close_from(start: i32) {
+fn close_from(start: i32, keep: RawFd) {
     let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
     let limit = if max < 0 {
         1024
@@ -182,6 +207,9 @@ fn close_from(start: i32) {
         (max as i32).min(4096)
     };
     for fd in start..limit {
+        if fd == keep {
+            continue;
+        }
         unsafe {
             libc::close(fd);
         }

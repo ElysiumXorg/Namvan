@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (unreleased)
+
+- Start a private session with `namvan start --private` or `Ctrl-B p`. Command arguments are no longer saved and screen snapshots now require `save_screen=yes`.
+- `list` and `info` show program names without arguments, working directories or conversation IDs, including in JSON output.
+- Choose saved conversations individually. Failed launches keep the original session available for retry.
+- Recover layout and session metadata from `recovery.json` and report save errors while retrying.
+- Share process detection across sessions, check quiet shells less often and reuse prompt matches until the screen changes.
+
+## Initial import
 
 - Namvan starts from the MIT-licensed Tilik 0.2.0 source. It uses its own command, socket, environment variables, agent integrations and runtime directory.
 - Idle sessions no longer trigger periodic disk writes. `namvan prune` removes exited non-agent sessions without losing saved conversations.

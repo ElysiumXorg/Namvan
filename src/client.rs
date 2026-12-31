@@ -201,9 +201,14 @@ pub fn ensure_daemon(home: &Path) -> io::Result<()> {
         check_version(home)?;
         return Ok(());
     }
-    spawn_daemon(home)?;
+    let mut child = spawn_daemon(home)?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(3) {
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "daemon exited ({status}); run namvan doctor and check namvan.log"
+            )));
+        }
         if daemon_running(home) {
             let _ = sys::flock_unlock(&lock);
             check_version(home)?;
@@ -218,7 +223,7 @@ pub fn ensure_daemon(home: &Path) -> io::Result<()> {
     ))
 }
 
-pub fn spawn_daemon(home: &Path) -> io::Result<()> {
+fn spawn_daemon(home: &Path) -> io::Result<std::process::Child> {
     let exe = std::env::current_exe()?;
     // The caller holds start.lock. A quiet run shouldn't erase the last diagnostic.
     let path = paths::log_path(home);
@@ -249,8 +254,7 @@ pub fn spawn_daemon(home: &Path) -> io::Result<()> {
             Ok(())
         });
     }
-    cmd.spawn()?;
-    Ok(())
+    cmd.spawn()
 }
 
 pub fn start_daemon_foreground(home: &Path) -> io::Result<()> {

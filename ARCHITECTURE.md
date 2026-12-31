@@ -54,7 +54,8 @@ Every request carries an integer `id` and a string `op`. Every response echoes `
 | `op` | Purpose |
 | --- | --- |
 | `ping` | Liveness; returns daemon `pid` and session count |
-| `start` | Create a session. Fields: `name`, `cmd` (string array), optional `parent`, `cwd`, `cols`, `rows` |
+| `start` | Create a session. Fields: `name`, `cmd` (string array), optional `parent`, `cwd`, `cols`, `rows`, `private` (boolean, inherited from a private parent) |
+| `resume` | Start one restored conversation by `name`. Replace the saved record only after successful process setup and exec. |
 | `list` | All sessions |
 | `info` | One session by `name` |
 | `read` | Recent raw output. `name`, optional `max_bytes`. Response `data_b64` |
@@ -78,7 +79,7 @@ Every request carries an integer `id` and a string `op`. Every response echoes `
 | `close` | Remove an exited session and drop it from the layout |
 | `prune` | Remove exited sessions with no agent or agent session id, update the layout, and return the `removed` count |
 
-Session records include `name`, `pid`, `state`, `status`, `exit_code`, `parent`, `cmd`, `cols`, `rows`, `mailbox`, `unread`, `status_source`, `agent`, `age_secs`, and `status_secs`.
+Session records include `name`, `pid`, `state`, `status`, `exit_code`, `parent`, `private`, `cmd`, `cols`, `rows`, `mailbox`, `unread`, `status_source`, `agent`, `has_agent_session`, `restored`, `age_secs`, and `status_secs`. The response `cmd` array contains only the program basename or `[private]`. The directory and conversation ID stay in the daemon. Responses can include a `state_warning` if a save failed or the metadata copy was used.
 
 A successful `start` injects `NAMVAN`, `NAMVAN_SESSION`, `NAMVAN_PARENT`, `NAMVAN_HOME`, and `NAMVAN_SOCK` into the child.
 
@@ -148,7 +149,7 @@ Per-agent modules map official hook events onto namvan status:
 
 Claude mappings include `UserPromptSubmit` and tool events as `working`, `PermissionRequest` and attention notifications as `waiting`, `Stop` as `idle`, and `SessionEnd` as `done`. Codex mappings follow the same shape, with `PermissionRequest` as `waiting` and `Stop` as `idle`. Pi mappings use `before_agent_start`, `agent_start`, and `tool_execution_start` as `working`, `ui_prompt_start` as `waiting`, and `agent_settled` as `idle`. A pi process exit marks the session `done`.
 
-When no hook has reported for 20 seconds, the daemon checks whether the session command or a descendant process looks like `claude`, `codex`, or `pi`. A pi npm install is recognized from `pi-coding-agent` in the command line. On Linux that walk reads `/proc`. On macOS it reads `ps`. Recent output within 6 seconds counts as `working`. A permission phrase on the visible screen counts as `waiting`. Otherwise the fallback status is `idle`.
+The daemon classifies the command at startup, then drops its arguments. Hook reports take precedence for 20 seconds. When a shell needs fallback detection, the first lookup in a 500 ms sweep reads `/proc` on Linux or runs `ps` on macOS. All sessions share the resulting PID-to-agent map. Quiet shells are probed together every five seconds; input, output and pending status waits trigger the faster check. The prompt match is cached until output or a resize changes the screen. A permission phrase means `waiting`; otherwise output within six seconds means `working`, then `idle`.
 
 Hook setup is never automatic. `namvan agents setup` runs only for agents on `PATH`. It merges hook groups into the user Claude settings and Codex `hooks.json`, and writes the pi extension under the pi agent directory. It backs up each file it changes, and does not remove hooks or extensions the user already had. `namvan agents uninstall` removes only commands that contain the namvan hook marker and a pi extension that contains the namvan marker.
 
@@ -199,7 +200,9 @@ Unknown ops already return an error, so old clients stay compatible if they igno
 
 The daemon checkpoints session starts, exits, renames, removals and layout changes immediately. A timer batches agent and size changes and checks for new screen output and Linux working-directory changes. The daemon skips idle checkpoints and does not replace a byte-identical snapshot.
 
-`$NAMVAN_HOME/state.json` stores the layout and, for each session, the name, command, working directory, agent, agent session id, size, and a bounded plain-text screen. The daemon writes a temporary file, flushes it, and renames it over the previous file. On startup it restores those records as exited sessions and restores the layout. It does not spawn the saved commands. `resume` starts only `claude --resume`, `codex resume`, or `pi --session`, in the saved working directory. If a pi session id was not recorded, resume starts `pi --resume`.
+Version 2 of `$NAMVAN_HOME/state.json` stores non-private session names, program basenames, sizes, parent relationships and the corresponding layout. Only agent sessions include the directory and conversation ID. `save_screen=yes` additionally saves up to 16 KiB of screen text per non-private session. The default is off. A metadata-only `recovery.json` mirrors the same sessions, not earlier revisions. Both files use a flushed temporary file and atomic rename. A failed save is reported and retried. Loading validates the session list and layout before writing; unreadable or unsupported versions are not silently replaced.
+
+On startup the daemon imports legacy snapshots without retaining argv. Restored sessions start as exited. `resume` only constructs `claude --resume`, `codex resume`, `pi --session` or `pi --resume`. An exec failure is reported over a close-on-exec socket so the original record remains available for retry.
 
 Screen snapshots still begin with the same header. Flag bit 8 means bracketed paste is on. A trailing `u16` after the cells is the pane mouse mode. Older readers that stop after the cells still decode the screen.
 

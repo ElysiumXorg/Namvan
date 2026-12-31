@@ -126,7 +126,9 @@ fn pi_hook_updates_status_and_session_id() {
     assert!(hook.wait().unwrap().success());
     let info = wait_info(&h, "pi-sim", "\"status\":\"waiting\"");
     assert!(info.contains("\"agent\":\"pi\""), "{info}");
-    assert!(info.contains("\"agent_session\":\"sesspi1\""), "{info}");
+    assert!(info.contains("\"has_agent_session\":true"), "{info}");
+    assert!(!info.contains("sesspi1"));
+    assert!(!h.run_ok(&["list", "--json"]).contains("sesspi1"));
 
     let settled = h
         .cmd()
@@ -174,7 +176,15 @@ fn detects_pi_started_from_a_shell() {
     let started = h
         .cmd()
         .env("PATH", &path)
-        .args(["start", "--name", "shell-pi", "--", "sh", "-c", "pi"])
+        .args([
+            "start",
+            "--name",
+            "shell-pi",
+            "--",
+            "sh",
+            "-c",
+            "read tool; \"$tool\"",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -182,6 +192,8 @@ fn detects_pi_started_from_a_shell() {
         "{}",
         String::from_utf8_lossy(&started.stderr)
     );
+    // The launch arguments contain no agent name. Detection has to consult the process tree.
+    h.run_ok(&["send", "shell-pi", "--", "pi"]);
     let info = wait_info(&h, "shell-pi", "\"agent\":\"pi\"");
     assert!(info.contains("\"agent\":\"pi\""), "{info}");
 }
@@ -347,7 +359,7 @@ fn resume_pi_uses_session_flag_and_saved_directory() {
         .output()
         .unwrap();
     assert!(hook.status.success());
-    wait_info(&h, "agent", "\"agent_session\":\"sess-pi-9\"");
+    wait_info(&h, "agent", "\"has_agent_session\":true");
 
     h.run_ok(&["daemon", "stop"]);
     let restart = h
@@ -378,6 +390,41 @@ fn resume_pi_uses_session_flag_and_saved_directory() {
         !screen.contains("secret-flag"),
         "resume replayed the original flags: {screen}"
     );
+}
+
+#[test]
+fn failed_resume_keeps_the_saved_directory_and_id_for_retry() {
+    let h = Harness::new();
+    let work = h.user_home.join("project");
+    let bin_dir = h.user_home.join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let agent = bin_dir.join("pi");
+    let ready = "#!/bin/sh\nprintf 'STARTED:%s\\n' \"$*\"\nsleep 20\n";
+    write_exec(&agent, ready);
+    fs::write(h.home.join("state.json"), format!(
+        r#"{{"sessions":[{{"name":"retry","agent":"pi","agent_session":"saved-nine","cwd":"{}","cols":97,"rows":27}}]}}"#,
+        work.display())).unwrap();
+    let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap());
+    let start = h
+        .cmd()
+        .env("PATH", &path)
+        .args(["daemon", "start"])
+        .output()
+        .unwrap();
+    assert!(start.status.success());
+    let resume = || h.cmd().args(["resume", "retry"]).output().unwrap();
+    assert!(!resume().status.success(), "missing working directory");
+    fs::create_dir(&work).unwrap();
+    write_exec(&agent, "#!/nonexistent/namvan-interpreter\n");
+    assert!(!resume().status.success(), "exec failure");
+    let info = h.run_ok(&["info", "retry", "--json"]);
+    assert!(info.contains("\"restored\":true") && info.contains("\"cols\":97"));
+    write_exec(&agent, ready);
+    assert!(resume().status.success());
+    wait_screen(&h, "retry", "STARTED:--session saved-nine");
+    h.run_ok(&["daemon", "stop"]);
+    let saved = fs::read_to_string(h.home.join("state.json")).unwrap();
+    assert!(saved.contains("saved-nine") && saved.contains("project"));
 }
 
 #[test]

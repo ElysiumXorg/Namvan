@@ -1,6 +1,8 @@
 //! Atomic files for saved sessions, layout, and user settings.
 
 use crate::json::{self, Value};
+use crate::{layout, paths};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -9,6 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn state_path(home: &Path) -> PathBuf {
     home.join("state.json")
+}
+
+pub fn recovery_path(home: &Path) -> PathBuf {
+    home.join("recovery.json")
 }
 
 pub fn config_path(home: &Path) -> PathBuf {
@@ -23,6 +29,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
             .create(true)
             .write(true)
             .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .mode(0o600)
             .open(&tmp)?;
         file.write_all(data)?;
@@ -37,20 +44,87 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn load_state(home: &Path) -> Option<Value> {
-    let text = fs::read_to_string(state_path(home)).ok()?;
-    json::parse(&text).ok()
+pub struct SavedState {
+    pub data: Value,
+    pub recovered: bool,
 }
 
-pub fn save_state(home: &Path, value: &Value) -> io::Result<()> {
-    let mut text = value.stringify();
-    text.push('\n');
-    let path = state_path(home);
-    // A program may repaint the same screen. Only replace a changed snapshot.
-    if fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
+fn read_snapshot(path: &Path) -> io::Result<Value> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid session snapshot");
+    let data = json::parse(&fs::read_to_string(path)?).map_err(|_| invalid())?;
+    if !matches!(data.get("version"), None | Some(Value::Number(1 | 2))) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unknown session snapshot version",
+        ));
+    }
+    let mut names = HashSet::new();
+    for session in data
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?
+    {
+        let name = session
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        if !paths::valid_name(name) || !names.insert(name) {
+            return Err(invalid());
+        }
+    }
+    if let Some(layout) = data.get("layout") {
+        if !layout.is_null() && layout::Layout::from_value(layout).is_none() {
+            return Err(invalid());
+        }
+    }
+    Ok(data)
+}
+
+pub fn load_state(home: &Path) -> io::Result<Option<SavedState>> {
+    use io::ErrorKind::{InvalidData, NotFound};
+    let primary_error = match read_snapshot(&state_path(home)) {
+        Ok(data) => {
+            return Ok(Some(SavedState {
+                data,
+                recovered: false,
+            }))
+        }
+        Err(e) if matches!(e.kind(), NotFound | InvalidData) => e,
+        Err(e) => return Err(e),
+    };
+    match read_snapshot(&recovery_path(home)) {
+        Ok(data) => Ok(Some(SavedState {
+            data,
+            recovered: true,
+        })),
+        Err(e) if e.kind() == NotFound && primary_error.kind() == NotFound => Ok(None),
+        Err(_) => Err(io::Error::new(
+            InvalidData,
+            "cannot restore saved sessions; run namvan doctor before starting again",
+        )),
+    }
+}
+
+fn replace_changed(path: &Path, text: &str) -> io::Result<()> {
+    // Repainting the same screen doesn't require another fsync.
+    if fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
         return Ok(());
     }
-    atomic_write(&path, text.as_bytes())
+    atomic_write(path, text.as_bytes())
+}
+
+/// The recovery copy contains current metadata, never old commands or screens.
+/// Don't duplicate the serialization when screen saving is disabled.
+pub fn save_state(home: &Path, mut root: Value, metadata: Option<Vec<Value>>) -> io::Result<()> {
+    let mut text = root.stringify();
+    text.push('\n');
+    replace_changed(&state_path(home), &text)?;
+    if let Some(sessions) = metadata {
+        root.set("sessions", Value::Array(sessions));
+        text = root.stringify();
+        text.push('\n');
+    }
+    replace_changed(&recovery_path(home), &text)
 }
 
 /// Preserve a distinct revision of an agent file before changing it.
@@ -93,6 +167,7 @@ pub struct Config {
     pub sidebar: u16,
     pub shell: String,
     pub resume: String,
+    pub save_screen: bool,
 }
 
 impl Default for Config {
@@ -104,6 +179,7 @@ impl Default for Config {
             sidebar: 30,
             shell: String::new(),
             resume: "ask".into(),
+            save_screen: false,
         }
     }
 }
@@ -142,6 +218,7 @@ impl Config {
                 }
                 "shell" => self.shell = value.to_string(),
                 "resume" if value == "ask" || value == "no" => self.resume = value.to_string(),
+                "save_screen" => self.save_screen = value == "yes",
                 _ => {}
             }
         }
@@ -149,13 +226,14 @@ impl Config {
 
     pub fn save(&self, home: &Path) -> io::Result<()> {
         let text = format!(
-            "# namvan user settings\ntheme={}\nicons={}\nconfirm_stop={}\nsidebar={}\nshell={}\nresume={}\n",
+            "# namvan user settings\ntheme={}\nicons={}\nconfirm_stop={}\nsidebar={}\nshell={}\nresume={}\nsave_screen={}\n",
             self.theme,
             self.icons,
             if self.confirm_stop { "yes" } else { "no" },
             self.sidebar,
             self.shell,
-            self.resume
+            self.resume,
+            if self.save_screen { "yes" } else { "no" }
         );
         atomic_write(&config_path(home), text.as_bytes())?;
         // Keep the stage 4 file in step so an older note about ui.conf still matches.

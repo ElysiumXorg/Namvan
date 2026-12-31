@@ -240,6 +240,43 @@ pub fn rename_layout(layout: &mut Value, old: &str, new: &str) {
     }
 }
 
+/// Persist only panes belonging to restorable sessions. A tab title can still
+/// name a private pane after that pane has been moved or closed.
+pub fn saved_layout(layout: &Value, keep: impl Fn(&str) -> bool) -> Value {
+    let Some(mut saved) = Layout::from_value(layout) else {
+        return Value::Null;
+    };
+    let active = saved.active;
+    let mut index = 0;
+    let mut removed_before_active = 0;
+    saved.tabs.retain_mut(|tab| {
+        let before_active = index < active;
+        index += 1;
+        let leaves = tab.root.leaves();
+        let focused = leaves.get(tab.focus);
+        for name in leaves.iter().filter(|name| !keep(name)) {
+            if !tab.root.prune(name) {
+                removed_before_active += usize::from(before_active);
+                return false;
+            }
+        }
+        let remaining = tab.root.leaves();
+        tab.focus = remaining
+            .iter()
+            .position(|name| Some(name) == focused)
+            .unwrap_or(0);
+        if !keep(&tab.title) {
+            tab.title = remaining[tab.focus].clone();
+        }
+        true
+    });
+    if saved.tabs.is_empty() {
+        return Value::Null;
+    }
+    saved.active = (active - removed_before_active).min(saved.tabs.len() - 1);
+    saved.to_value()
+}
+
 pub fn prune_layout(layout: &mut Value, gone: &str) {
     let Some(mut parsed) = Layout::from_value(layout) else {
         return;
@@ -267,6 +304,35 @@ pub fn prune_layout(layout: &mut Value, gone: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_leaf_and_title_stay_out_of_saved_layout() {
+        let mut layout = Layout::single("private-name");
+        layout.tabs[0].root = Node::Split {
+            dir: SplitDir::Row,
+            ratio: 50,
+            a: Box::new(Node::Leaf {
+                session: "private-name".into(),
+            }),
+            b: Box::new(Node::Leaf {
+                session: "visible".into(),
+            }),
+        };
+        let saved = saved_layout(&layout.to_value(), |name| name == "visible");
+        assert_eq!(saved, Layout::single("visible").to_value());
+        assert!(saved_layout(&layout.to_value(), |_| false).is_null());
+    }
+
+    #[test]
+    fn removing_a_private_tab_keeps_the_selected_public_tab() {
+        let mut layout = Layout::single("private");
+        layout.tabs.extend(Layout::single("chosen").tabs);
+        layout.tabs.extend(Layout::single("other").tabs);
+        layout.active = 1;
+        let saved = saved_layout(&layout.to_value(), |name| name != "private");
+        let saved = Layout::from_value(&saved).unwrap();
+        assert_eq!(saved.tabs[saved.active].title, "chosen");
+    }
 
     #[test]
     fn split_round_trip_and_prune() {
