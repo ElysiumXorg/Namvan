@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+  schedule:
+    - cron: '17 4 * * 1'
   workflow_dispatch:
     inputs:
       build_release:
@@ -15,8 +17,36 @@ permissions:
   contents: read
 
 jobs:
+  scan:
+    name: Scan for secrets and personal data
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Gitleaks 8.30.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum --check
+          mkdir scan-bin
+          tar -xzf gitleaks.tar.gz -C scan-bin gitleaks
+          echo "$RUNNER_TEMP/scan-bin" >> "$GITHUB_PATH"
+      - name: Check tracked files, history and pull request metadata
+        # Pull requests and other branches never receive the private list.
+        env:
+          NAMVAN_PRIVATE_PATTERNS: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.NAMVAN_PRIVATE_PATTERNS || '' }}
+        run: python3 scripts/scan.py history
+      - name: Check the scanner with synthetic data
+        run: python3 -B scripts/test_scan.py
+
   test:
     name: Test (${{ matrix.os }})
+    needs: scan
+    if: >-
+      github.event_name != 'schedule' && github.event.action != 'edited' &&
+      (github.event_name != 'push' || github.ref == 'refs/heads/main')
     strategy:
       fail-fast: false
       matrix:

@@ -204,6 +204,24 @@ On Linux, omit `taskpolicy -b`. The disk checks do not start a build. Reuse the 
 
 CI runs formatting, Clippy and the full test suite (`cargo test --locked`), including the stalled-client stress test. While the repository is private, pushes to `main` and pull requests use Linux. A manual CI run also tests macOS. Public repositories run both automatically. Select **Build release packages** on a manual run to download Linux and macOS packages from the run's artifacts without publishing a release.
 
+### Checking changes before sharing them
+
+Use Python 3 and [Gitleaks](https://github.com/gitleaks/gitleaks) (on macOS, `brew install gitleaks`). From the repository root:
+
+```sh
+python3 scripts/scan.py staged      # Git index and local commit identities
+python3 scripts/scan.py history     # index, all fetched history, branches and tags
+python3 -B scripts/test_scan.py     # synthetic checks, no private data needed
+```
+
+For the solo workflow, stage and review the intended changes, then run `scripts/ship.sh "Commit subject"` with an optional second argument for the body. This checks the index and message, commits, scans history and runs `git push` only if the scan passes. A history failure leaves the commit local. Plain Git commands do not invoke this helper.
+
+The scanner checks whole blobs, names, messages and identities. It flags likely credentials, non-public email addresses, personal home paths, Indonesian mobile numbers, sensitive file types and content it cannot read as UTF-8. Use a GitHub noreply commit address to keep personal mail out of history. Reports identify a rule and a Git object rather than quoting the match. To locate a blob locally, use `git rev-list --objects --all` or `git ls-files --stage`.
+
+For additional private terms, use `.git/info/private-patterns` (one literal per line, `#` starts a comment). Never commit this list. CI can use the optional repository secret `NAMVAN_PRIVATE_PATTERNS` in the same format on trusted `main` runs. Pull requests and other branches use only public rules.
+
+CI scans the fetched history before tests and packaging, checks pull request titles and descriptions, and repeats the scan weekly. CI runs **after** a push: if a real credential has already left your machine, revoke or rotate it. Deleting a file in a later commit does not remove the original from history.
+
 ## Protocol
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the socket protocol, screen snapshots, and saved state.
