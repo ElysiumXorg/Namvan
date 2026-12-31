@@ -123,29 +123,35 @@ impl UiPty {
         let start = Instant::now();
         let mut tmp = [0u8; 4096];
         set_nonblock(self.master);
-        while start.elapsed() < timeout {
-            let n = unsafe { libc_read(self.master, tmp.as_mut_ptr(), tmp.len()) };
-            if n > 0 {
-                self.buf.extend_from_slice(&tmp[..n as usize]);
-            } else {
-                thread::sleep(Duration::from_millis(20));
+        let mut fd = libc::pollfd {
+            fd: self.master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while let Some(left) = timeout.checked_sub(start.elapsed()) {
+            let rc = unsafe { libc::poll(&mut fd, 1, left.as_millis() as i32) };
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
+            assert!(rc >= 0, "PTY poll: {}", std::io::Error::last_os_error());
+            if rc == 0 || fd.revents & libc::POLLIN == 0 {
+                break;
+            }
+            let n = unsafe { libc_read(self.master, tmp.as_mut_ptr(), tmp.len()) };
+            if n <= 0 {
+                break;
+            }
+            self.buf.extend_from_slice(&tmp[..n as usize]);
         }
     }
 
     fn wait_for(&mut self, needle: &str, timeout: Duration) {
         let start = Instant::now();
-        let mut tmp = [0u8; 4096];
-        set_nonblock(self.master);
         while start.elapsed() < timeout {
-            let n = unsafe { libc_read(self.master, tmp.as_mut_ptr(), tmp.len()) };
-            if n > 0 {
-                self.buf.extend_from_slice(&tmp[..n as usize]);
-                if plain(&self.buf).contains(needle) {
-                    return;
-                }
-            } else {
-                thread::sleep(Duration::from_millis(20));
+            // Read a burst before decoding: on macOS one redraw spans many reads.
+            self.drain_for(Duration::from_millis(20));
+            if plain(&self.buf).contains(needle) {
+                return;
             }
         }
         panic!(
@@ -156,13 +162,7 @@ impl UiPty {
 
     fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
         let start = Instant::now();
-        let mut tmp = [0u8; 8192];
-        set_nonblock(self.master);
         loop {
-            let n = unsafe { libc_read(self.master, tmp.as_mut_ptr(), tmp.len()) };
-            if n > 0 {
-                self.buf.extend_from_slice(&tmp[..n as usize]);
-            }
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status;
             }
@@ -170,7 +170,7 @@ impl UiPty {
                 let _ = self.child.kill();
                 panic!("UI did not exit; output {:?}", plain(&self.buf));
             }
-            thread::sleep(Duration::from_millis(20));
+            self.drain_for(Duration::from_millis(20));
         }
     }
 
@@ -329,7 +329,9 @@ fn ui_create_rename_scroll_resize_and_stop() {
         if start.elapsed() > Duration::from_secs(3) {
             panic!("resize did not reach the UI pane: {info}");
         }
-        thread::sleep(Duration::from_millis(40));
+        // Keep consuming redraws while polling the daemon. An unread PTY can
+        // otherwise block the UI before it handles SIGWINCH or the next key.
+        ui.drain_for(Duration::from_millis(40));
     }
 
     ui.write_all(b"\x02n");
@@ -353,7 +355,7 @@ fn ui_create_rename_scroll_resize_and_stop() {
         if start.elapsed() > Duration::from_secs(3) {
             panic!("rename failed: {list}");
         }
-        thread::sleep(Duration::from_millis(40));
+        ui.drain_for(Duration::from_millis(40));
     }
 
     ui.write_all(b"\x02x");
@@ -368,7 +370,7 @@ fn ui_create_rename_scroll_resize_and_stop() {
         if start.elapsed() > Duration::from_secs(3) {
             panic!("stop failed: {list}");
         }
-        thread::sleep(Duration::from_millis(40));
+        ui.drain_for(Duration::from_millis(40));
     }
 
     ui.write_all(b"\x02d");

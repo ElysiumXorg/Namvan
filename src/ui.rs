@@ -2366,23 +2366,12 @@ impl Ui {
         for r in 0..rows {
             let seq = format!("\x1b[{};{}H", y + r, x);
             out.extend_from_slice(seq.as_bytes());
-            for c in 0..cols {
-                if let Some(screen) = screen {
-                    if (r as usize) < screen.rows as usize && (c as usize) < screen.cols as usize {
-                        let idx = r as usize * screen.cols as usize + c as usize;
-                        if let Some(cell) = screen.cells.get(idx) {
-                            if cell.width == 0 {
-                                continue;
-                            }
-                            push_cell_themed(out, cell, &self.theme);
-                            continue;
-                        }
-                    }
-                }
-                push_bg(out, self.theme.bg);
-                push_fg(out, self.theme.text);
-                out.push(b' ');
-            }
+            let cells = screen.and_then(|screen| {
+                let width = screen.cols as usize;
+                let start = r as usize * width;
+                screen.cells.get(start..start + width)
+            });
+            push_row(out, cells.unwrap_or_default(), cols, &self.theme);
         }
     }
 
@@ -3166,7 +3155,33 @@ fn push_bg(out: &mut Vec<u8>, color: (u8, u8, u8)) {
     out.extend_from_slice(seq.as_bytes());
 }
 
-fn push_cell_themed(out: &mut Vec<u8>, cell: &Cell, theme: &Theme) {
+fn push_row(out: &mut Vec<u8>, cells: &[Cell], cols: u16, theme: &Theme) {
+    let blank = Cell {
+        ch: ' ',
+        width: 1,
+        fg: Color::Default,
+        bg: Color::Default,
+        attrs: 0,
+    };
+    // A full set of color escapes per cell can fill the PTY before the UI
+    // gets back to polling for input. Attributes persist across adjacent cells.
+    let mut style = None;
+    for col in 0..cols as usize {
+        let cell = cells.get(col).unwrap_or(&blank);
+        if cell.width == 0 {
+            continue;
+        }
+        let next = (cell.fg, cell.bg, cell.attrs);
+        if style != Some(next) {
+            push_cell_style(out, cell, theme);
+            style = Some(next);
+        }
+        let ch = if cell.attrs & 32 != 0 { ' ' } else { cell.ch };
+        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+}
+
+fn push_cell_style(out: &mut Vec<u8>, cell: &Cell, theme: &Theme) {
     out.extend_from_slice(b"\x1b[0m");
     if cell.attrs & 1 != 0 {
         out.extend_from_slice(b"\x1b[1m");
@@ -3187,12 +3202,6 @@ fn push_cell_themed(out: &mut Vec<u8>, cell: &Cell, theme: &Theme) {
     match cell.bg {
         Color::Default => push_bg(out, theme.bg),
         other => push_color(out, other, false),
-    }
-    if cell.attrs & 32 != 0 {
-        out.push(b' ');
-    } else {
-        let mut buf = [0u8; 4];
-        out.extend_from_slice(cell.ch.encode_utf8(&mut buf).as_bytes());
     }
 }
 
@@ -3430,5 +3439,39 @@ fn utf8_len(b: u8) -> usize {
         4
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_reuses_styles_and_resets_them_for_padding() {
+        let red = Cell {
+            ch: 'r',
+            width: 1,
+            fg: Color::Indexed(1),
+            bg: Color::Default,
+            attrs: 0,
+        };
+        let cells = [
+            red,
+            red,
+            Cell {
+                ch: '漢',
+                width: 2,
+                ..red
+            },
+            Cell { width: 0, ..red },
+            Cell { attrs: 1, ..red },
+        ];
+        let mut out = Vec::new();
+        push_row(&mut out, &cells, 7, &theme_night());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("rr漢\x1b[0m\x1b[1m"));
+        assert_eq!(text.matches("\x1b[31m").count(), 2);
+        assert_eq!(text.matches("\x1b[0m").count(), 3);
+        assert!(text.ends_with("  "));
     }
 }
