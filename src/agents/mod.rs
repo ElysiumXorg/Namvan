@@ -8,13 +8,17 @@ pub mod setup;
 
 use crate::json::{self, Value};
 
-/// Read a hook payload and return the namvan status it implies.
-pub fn status_from_payload(agent: &str, payload: &Value) -> Option<&'static str> {
-    let event = payload
+pub fn event_name(payload: &Value) -> &str {
+    payload
         .get("hook_event_name")
         .and_then(Value::as_str)
         .or_else(|| payload.get("type").and_then(Value::as_str))
-        .unwrap_or("");
+        .unwrap_or("")
+}
+
+/// Read a hook payload and return the namvan status it implies.
+pub fn status_from_payload(agent: &str, payload: &Value) -> Option<&'static str> {
+    let event = event_name(payload);
     match agent {
         "claude" => {
             let note = payload.get("notification_type").and_then(Value::as_str);
@@ -40,7 +44,13 @@ pub fn parse_payload(raw: &str) -> Result<Value, String> {
     // parser rejects those, so fall back to the string fields status needs.
     let mut value = Value::obj();
     let mut found = false;
-    for key in ["hook_event_name", "notification_type", "type", "session_id"] {
+    for key in [
+        "hook_event_name",
+        "notification_type",
+        "type",
+        "session_id",
+        "cwd",
+    ] {
         if let Some(text) = json_string_field(raw, key) {
             value.set(key, json::s(&text));
             found = true;

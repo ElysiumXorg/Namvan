@@ -154,7 +154,18 @@ fn simulated_claude_and_codex_hooks_update_status() {
         "-c",
         "sleep 20",
     ]);
-    h.run_ok(&["start", "--name", "codex-sim", "--", "sh", "-c", "sleep 20"]);
+    // Codex hooks have to originate in the target PTY, not just inherit its name.
+    h.run_ok(&[
+        "start",
+        "--name",
+        "codex-sim",
+        "--",
+        "sh",
+        "-c",
+        r#"while IFS= read -r event; do printf '%s' "$event" | "$1" hook codex; done"#,
+        "sh",
+        bin().to_str().unwrap(),
+    ]);
 
     hook(
         &h,
@@ -195,25 +206,245 @@ fn simulated_claude_and_codex_hooks_update_status() {
     hook(&h, "claude-sim", "claude", r#"{"hook_event_name":"Stop"}"#);
     h.wait_info("claude-sim", "\"status\":\"idle\"", Duration::from_secs(2));
 
-    hook(
-        &h,
+    h.run_ok(&[
+        "send",
         "codex-sim",
-        "codex",
+        "--",
         r#"{"hook_event_name":"PermissionRequest"}"#,
-    );
+    ]);
     h.wait_info(
         "codex-sim",
         "\"status\":\"waiting\"",
         Duration::from_secs(2),
     );
 
+    h.run_ok(&[
+        "send",
+        "codex-sim",
+        "--",
+        r#"{"type":"agent-turn-complete"}"#,
+    ]);
+    h.wait_info("codex-sim", "\"status\":\"idle\"", Duration::from_secs(2));
+}
+
+#[test]
+fn codex_rejects_misrouted_hooks_and_keeps_the_conversation_directory() {
+    let h = Harness::new();
+    let work = h.user_home.join("project space");
+    fs::create_dir(&work).unwrap();
+    h.run_ok(&[
+        "start", "--name", "normal", "--", "sh", "-c",
+        r#"cd "$HOME/project space" && "$1" hook codex '{"hook_event_name":"SessionStart","session_id":"normal-id"}' && cd .. && cat"#,
+        "sh", bin().to_str().unwrap(),
+    ]);
+    h.wait_info(
+        "normal",
+        "\"has_agent_session\":true",
+        Duration::from_secs(3),
+    );
+    // A shared server can inherit the normal PTY's name for a different session.
     hook(
         &h,
-        "codex-sim",
+        "normal",
         "codex",
-        r#"{"type":"agent-turn-complete"}"#,
+        r#"{"hook_event_name":"PermissionRequest","session_id":"foreign-id"}"#,
     );
-    h.wait_info("codex-sim", "\"status\":\"idle\"", Duration::from_secs(2));
+    assert!(h.info("normal").contains("\"status\":\"idle\""));
+    h.run_ok(&[
+        "start", "--private", "--name", "scratch", "--", "sh", "-c",
+        r#"NAMVAN_SESSION=normal "$1" hook codex '{"hook_event_name":"UserPromptSubmit","session_id":"private-id"}'
+           "$1" hook codex '{"hook_event_name":"PermissionRequest","session_id":"private-id"}'
+           cat"#,
+        "sh", bin().to_str().unwrap(),
+    ]);
+    let private = h.wait_info("scratch", "\"status\":\"waiting\"", Duration::from_secs(3));
+    assert!(private.contains("\"has_agent_session\":false"));
+    assert!(h.info("normal").contains("\"status\":\"idle\""));
+    let start = Instant::now();
+    while !fs::read_to_string(h.home.join("state.json"))
+        .unwrap()
+        .contains("normal-id")
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(100));
+    }
+    h.run_ok(&["daemon", "stop"]);
+    for path in ["state.json", "recovery.json"] {
+        let data = fs::read_to_string(h.home.join(path)).unwrap();
+        assert!(
+            data.contains("normal-id")
+                && data.contains(&work.canonicalize().unwrap().display().to_string())
+        );
+        assert!(
+            !data.contains("private-id")
+                && !data.contains("foreign-id")
+                && !data.contains("scratch")
+        );
+    }
+}
+
+#[test]
+fn codex_launch_and_resume_use_a_local_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new();
+    h.run_ok(&["daemon", "stop"]);
+    let tool = h.user_home.join("codex");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/launches"
+"$TEST_BIN" hook codex '{"hook_event_name":"SessionStart","session_id":"local-id"}'
+cat
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let start = || {
+        let path = format!(
+            "{}:{}",
+            h.user_home.display(),
+            std::env::var("PATH").unwrap()
+        );
+        assert!(h
+            .cmd()
+            .env("PATH", path)
+            .env("TEST_BIN", bin())
+            .args(["daemon", "start"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    };
+    start();
+    h.run_ok(&["start", "--name", "local", "--", "codex"]);
+    h.wait_info(
+        "local",
+        "\"has_agent_session\":true",
+        Duration::from_secs(3),
+    );
+    h.run_ok(&["daemon", "stop"]);
+    start();
+    h.run_ok(&["resume", "local"]);
+    h.wait_info(
+        "local",
+        "\"status_source\":\"hook\"",
+        Duration::from_secs(3),
+    );
+    assert_eq!(
+        fs::read_to_string(h.user_home.join("launches")).unwrap(),
+        "--no-daemon\nresume --no-daemon local-id\n"
+    );
+}
+
+#[test]
+fn codex_submits_once_and_keeps_raw_bytes() {
+    let h = Harness::new();
+    let expected =
+        b"\x1b[200~one\x1b[201~\r\x1b[200~two\nlines\x1b[201~\r\x1b[200~three\x1b[201~\rraw\n";
+    h.run_ok(&[
+        "start", "--name", "editor", "--", "sh", "-c",
+        r#"stty raw -echo; "$2" hook codex '{"hook_event_name":"Stop"}'; printf '\033[?2004hREADY'; dd bs=1 count="$1" of="$HOME/input" 2>/dev/null; echo COMPLETE; cat"#,
+        "codex", &expected.len().to_string(), bin().to_str().unwrap(),
+    ]);
+    let start = Instant::now();
+    while !h.run_ok(&["screen", "editor"]).contains("READY") {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(40));
+    }
+    h.run_ok(&["send", "editor", "--", "one"]);
+    h.run_ok(&[
+        "msg",
+        "send",
+        "editor",
+        "--input",
+        "--force",
+        "--",
+        "two\nlines",
+    ]);
+    h.run_ok(&["msg", "send", "editor", "--input", "--", "three"]);
+    let path = h.user_home.join("input");
+    let start = Instant::now();
+    while fs::read(&path).unwrap_or_default().len() < expected.len() - 4 {
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "unexpected bytes: {:?}",
+            fs::read(&path)
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+    h.run_ok(&["send", "editor", "--no-enter", "--", "raw\n"]);
+    while !h.run_ok(&["screen", "editor"]).contains("COMPLETE") {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(fs::read(path).unwrap(), expected);
+}
+
+#[test]
+fn codex_session_start_is_not_turn_completion() {
+    let h = Harness::new();
+    h.run_ok(&[
+        "start",
+        "--name",
+        "turn",
+        "--",
+        "sh",
+        "-c",
+        r#"read -r prompt
+           sleep 0.2
+           "$1" hook codex '{"hook_event_name":"SessionStart","session_id":"turn-id"}'
+           read -r proceed
+           "$1" hook codex '{"hook_event_name":"UserPromptSubmit","session_id":"turn-id"}'
+           read -r finish
+           "$1" hook codex '{"hook_event_name":"Stop","session_id":"turn-id"}'
+           cat"#,
+        "codex",
+        bin().to_str().unwrap(),
+    ]);
+    h.run_ok(&["send", "turn", "--", "question"]);
+    let mut waiter = h
+        .cmd()
+        .args(["wait", "turn", "--until", "idle", "--timeout", "4000"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    h.wait_info("turn", "\"has_agent_session\":true", Duration::from_secs(3));
+    assert!(waiter.try_wait().unwrap().is_none());
+    assert!(!h
+        .cmd()
+        .args(["wait", "turn", "--until", "idle", "--timeout", "100"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    h.run_ok(&["send", "turn", "--", "go"]);
+    h.wait_info("turn", "\"status\":\"working\"", Duration::from_secs(2));
+    h.run_ok(&["send", "turn", "--", "finish"]);
+    assert!(waiter.wait().unwrap().success());
+    assert!(h.info("turn").contains("\"status\":\"idle\""));
+}
+
+#[test]
+fn codex_returning_to_a_shell_releases_fallback_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new();
+    let tool = h.user_home.join("codex");
+    fs::write(&tool, "#!/bin/sh\necho 'Hooks need review'\nread -r end\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    h.run_ok(&[
+        "start",
+        "--name",
+        "shell",
+        "--",
+        "sh",
+        "-c",
+        r#"read -r tool; "$HOME/$tool"; echo back; cat"#,
+    ]);
+    h.run_ok(&["send", "shell", "--", "codex"]);
+    h.wait_info("shell", "\"status\":\"waiting\"", Duration::from_secs(3));
+    h.run_ok(&["send", "shell", "--", "return"]);
+    let info = h.wait_info("shell", "\"status\":\"idle\"", Duration::from_secs(4));
+    assert!(info.contains("\"state\":\"running\""));
 }
 
 #[test]

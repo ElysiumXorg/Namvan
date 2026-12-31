@@ -106,7 +106,7 @@ Use `namvan list` to review sessions. `namvan prune` removes exited sessions exc
 
 When the background daemon starts, a nonempty `namvan.log` becomes `namvan.log.previous`, replacing the previous diagnostic log. Agent setup and guide installation reuse identical backups rather than making a new copy of the same contents.
 
-After a restart, saved sessions come back as exited. No command is rerun automatically. The UI asks about each saved agent conversation separately: `y` resumes it, `n` skips it and `Esc` skips the rest. Skipped conversations stay available. Resume runs `claude --resume`, `codex resume`, or `pi --session` in the saved directory, using the recorded session ID when available. Without an ID, pi uses `pi --resume`. If the directory or executable is unavailable, fix it and retry:
+After a restart, saved sessions come back as exited. No command is rerun automatically. The UI asks about each saved agent conversation separately: `y` resumes it, `n` skips it and `Esc` skips the rest. Skipped conversations stay available. Resume runs `claude --resume`, `codex resume --no-daemon`, or `pi --session` in the saved directory, using the recorded session ID when available. Without an ID, pi uses `pi --resume`. If the directory or executable is unavailable, fix it and retry:
 
 ```sh
 namvan resume NAME
@@ -132,13 +132,17 @@ namvan agents uninstall
 
 The hook command is `namvan hook claude`, `namvan hook codex`, or `namvan hook pi`. It reads the official JSON payload, including `session_id`, prints nothing, and exits successfully even if namvan is not running. The pi extension does nothing unless `NAMVAN_SESSION` is set, and it ignores errors if namvan is down.
 
+For Codex, use `namvan start --name work -- codex` or type `codex --no-daemon` inside a shell. Namvan adds `--no-daemon` to a bare Codex launch and to resume, not to commands you type or commands with explicit arguments. Use a Codex CLI that supports this flag. A shared Codex server can inherit another session's environment. Namvan ignores hooks from outside the target terminal session and falls back to process and screen detection without recording an ID from those hooks.
+
+If you used a shared Codex server with an older Namvan build, a saved ID could belong to another conversation. Skip any uncertain entry on restart and select the conversation yourself with `codex resume --no-daemon` in the intended directory.
+
 Pi reports `working` while a run is in progress, `waiting` while an extension dialog is open, and `idle` when the run settles. If pi is the session command, its exit marks the session `done`.
 
-If you start pi from a shell after `cd`, Namvan saves the working directory with the conversation ID. Later directory changes in that shell do not move the saved conversation.
+When a Codex or pi hook reports a new conversation ID, Namvan saves its working directory with it. Later directory changes in that shell do not move the saved conversation.
 
 If hooks or the extension are not installed, namvan still looks for a `claude`, `codex`, or `pi` process in the session, including pi started from a shell and pi installed through npm or as a standalone binary. It then uses recent terminal output plus a few permission phrases on the screen. Hook reports take precedence for 20 seconds. A pi dialog is the exception: it stays `waiting` until the next status report or exit, even if the screen is quiet.
 
-`namvan send` and `namvan msg send --input` submit a pi prompt with Enter. After a prompt is submitted, `namvan wait --until idle` waits for that turn to finish instead of returning the idle status from before the prompt.
+`namvan send` and `namvan msg send --input` submit Codex and pi prompts with Enter. With Codex, Namvan uses bracketed paste when the terminal requests it. `send --no-enter` sends the original bytes. `namvan wait --until idle` waits for queued input and does not mistake Codex session startup for a finished turn.
 
 ## Collaboration guide
 

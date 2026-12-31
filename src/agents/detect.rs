@@ -162,7 +162,7 @@ fn ps_table() -> HashMap<i32, ProcInfo> {
 }
 
 /// Conservative screen check for a prompt that needs the user.
-pub fn screen_needs_user(screen: &str) -> bool {
+pub fn screen_needs_user(agent: AgentKind, screen: &str) -> bool {
     let tail: String = screen
         .lines()
         .rev()
@@ -174,11 +174,17 @@ pub fn screen_needs_user(screen: &str) -> bool {
         .collect::<Vec<_>>()
         .join("\n")
         .to_ascii_lowercase();
+    // Codex's welcome screen lists /permissions even when the editor is idle.
+    if agent == AgentKind::Codex {
+        if codex::screen_needs_user(&tail) {
+            return true;
+        }
+    } else if tail.contains("permission") || tail.contains("approve") {
+        return true;
+    }
     const NEEDLES: &[&str] = &[
         "do you want to proceed",
         "allow this",
-        "permission",
-        "approve",
         "[y/n]",
         "yes, and",
         "waiting for approval",
@@ -272,9 +278,27 @@ mod tests {
     }
 
     #[test]
+    fn codex_help_is_not_a_dialog_but_review_and_resume_are() {
+        let needs_user = |text| screen_needs_user(AgentKind::Codex, text);
+        assert!(!needs_user(
+            "/permissions - choose what Codex is allowed to do\n? for shortcuts"
+        ));
+        assert!(needs_user(
+            "Hooks need review\n1. Review hooks\n2. Trust all and continue"
+        ));
+        assert!(needs_user(
+            "Working directory · resume\n1. Use session directory\n2. Use current directory"
+        ));
+        assert!(needs_user("Would you like to run the following command?"));
+    }
+
+    #[test]
     fn fallback_prefers_a_permission_prompt() {
         assert_eq!(
-            fallback_status(true, screen_needs_user("Do you want to proceed?\n1. Yes\n")),
+            fallback_status(
+                true,
+                screen_needs_user(AgentKind::Claude, "Do you want to proceed?\n1. Yes\n")
+            ),
             "waiting"
         );
         assert_eq!(fallback_status(true, false), "working");
@@ -282,7 +306,7 @@ mod tests {
         let mut screen = String::from("Do you want to proceed?\n");
         screen.push_str(&"\n".repeat(20));
         assert_eq!(
-            fallback_status(false, screen_needs_user(&screen)),
+            fallback_status(false, screen_needs_user(AgentKind::Claude, &screen)),
             "waiting"
         );
     }

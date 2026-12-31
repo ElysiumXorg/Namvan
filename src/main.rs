@@ -547,6 +547,9 @@ fn cmd_send(home: &Path, args: &[String]) -> i32 {
     };
     let mut req = proto::req(0, "send");
     req.set("name", json::s(&name));
+    if no_enter {
+        req.set("raw", json::b(true));
+    }
     req.set("data_b64", json::s(&crate::b64::encode(&data)));
     match conn.request(req) {
         Ok(resp) => {
@@ -1164,6 +1167,22 @@ fn cmd_hook(home: &Path, args: &[String]) -> i32 {
     req.set("session", json::s(&session));
     req.set("state", json::s(status));
     req.set("source", json::s("hook"));
+    if agent == "codex" {
+        // Codex runs hooks in their own POSIX sessions. The launcher belongs
+        // to the PTY for local runs, but not for a shared app server.
+        let parent = unsafe { libc::getppid() };
+        let sid = unsafe { libc::getsid(parent) };
+        if parent <= 1 || sid <= 0 {
+            return 0;
+        }
+        req.set("hook_sid", json::n(sid as i64));
+        if agents::event_name(&payload) == "SessionStart" {
+            req.set("initial", json::b(true));
+        }
+        if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+            req.set("cwd", json::s(cwd));
+        }
+    }
     if let Some(id) = payload.get("session_id").and_then(Value::as_str) {
         req.set("agent_session", json::s(id));
     }

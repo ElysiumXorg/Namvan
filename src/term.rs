@@ -238,6 +238,10 @@ impl Term {
         self.alt_on
     }
 
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
     pub fn scrollback_len(&self) -> usize {
         self.scrollback.len()
     }

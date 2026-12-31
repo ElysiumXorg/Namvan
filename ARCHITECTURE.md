@@ -59,7 +59,7 @@ Every request carries an integer `id` and a string `op`. Every response echoes `
 | `list` | All sessions |
 | `info` | One session by `name` |
 | `read` | Recent raw output. `name`, optional `max_bytes`. Response `data_b64` |
-| `send` | Write bytes to a session. `name` and `data_b64` or `data` |
+| `send` | Write `data_b64` or `data` to `name`. Optional `raw=true` skips agent-specific paste and Enter formatting. |
 | `attach` | Become the interactive client for `name`. Optional `rows`, `cols` |
 | `follow` | Stream live PTY output for `name` without taking input |
 | `watch` | UI attach. Resizes the session, replies, then sends a `Screen` snapshot. Later PTY output is sent as PTY-out frames |
@@ -149,13 +149,15 @@ Per-agent modules map official hook events onto namvan status:
 
 Claude mappings include `UserPromptSubmit` and tool events as `working`, `PermissionRequest` and attention notifications as `waiting`, `Stop` as `idle`, and `SessionEnd` as `done`. Codex mappings follow the same shape, with `PermissionRequest` as `waiting` and `Stop` as `idle`. Pi mappings use `before_agent_start`, `agent_start`, and `tool_execution_start` as `working`, `ui_prompt_start` as `waiting`, and `agent_settled` as `idle`. When pi is the session command, its exit marks the session `done`.
 
+A Codex hook can run in a separate POSIX session from the process that launched it. `namvan hook codex` gets `hook_sid` from the launcher's session ID, not from the hook payload. The daemon ignores the report unless that ID matches the live PTY leader created by `setsid`. This prevents a detached app server from assigning another client's ID or status to the session whose environment it inherited. It is not an access control boundary against same-user socket clients. Bare Codex launches and constructed resumes use `--no-daemon`.
+
 Pi's `ui_prompt_start` opens a `waiting` span until the next status report (normally `ui_prompt_end`) or exit. When pi is a separate foreground job inside a shell, the daemon remembers its process group so a killed job can release the wait without a closing hook. Other hook reports take precedence over fallback for 20 seconds.
 
 The daemon classifies the command at startup, then drops its arguments. When a shell needs fallback detection, the first lookup in a 500 ms sweep reads `/proc` on Linux or runs `ps` on macOS. All sessions share the resulting PID-to-agent map. Quiet shells are probed together every five seconds; input, output and pending status waits trigger the faster check. The prompt match is cached until output or a resize changes the screen. A permission phrase means `waiting`; otherwise output within six seconds means `working`, then `idle`.
 
 Hook setup is never automatic. `namvan agents setup` runs only for agents on `PATH`. It merges hook groups into the user Claude settings and Codex `hooks.json`, and writes the pi extension under the pi agent directory. It backs up each file it changes, and does not remove hooks or extensions the user already had. `namvan agents uninstall` removes only commands that contain the namvan hook marker and a pi extension that contains the namvan marker.
 
-A session started with a parent may have at most 8 live children. `namvan wait NAME --until STATUS` uses `wait_status`. After a prompt is submitted to a detected agent, waiting for `idle` does not return the idle status from before that prompt. It waits until the agent reports again, or until a short grace period ends and the session is still idle.
+A session started with a parent may have at most 8 live children. `namvan wait NAME --until STATUS` uses `wait_status`. An idle wait cannot complete while safe input is queued. Programmatic input is formatted once at delivery: Codex receives a bracketed paste followed by Enter when paste mode is on, and pi receives a carriage return. After submission the previous idle status has a short grace period. Codex `SessionStart` reports carry `initial=true` and count as working, not completion, when a submission is outstanding.
 
 ## Events
 
@@ -200,11 +202,11 @@ Unknown ops already return an error, so old clients stay compatible if they igno
 
 ## Saved state
 
-The daemon checkpoints session starts, exits, renames, removals and layout changes immediately. A timer batches agent and size changes and checks for new screen output and agent working-directory changes (`/proc` on Linux, `proc_pidinfo` on macOS). For pi, the daemon samples the directory when a new conversation ID arrives and stops sampling the shell for that ID. The daemon skips idle checkpoints and does not replace a byte-identical snapshot.
+The daemon checkpoints session starts, exits, renames, removals and layout changes immediately. A timer batches agent and size changes and checks for new screen output and agent working-directory changes (`/proc` on Linux, `proc_pidinfo` on macOS). For Codex and pi, the daemon binds the directory when a new conversation ID arrives and stops sampling the shell for that ID. It prefers the absolute `cwd` from a matching Codex hook when available. The daemon skips idle checkpoints and does not replace a byte-identical snapshot.
 
 Version 2 of `$NAMVAN_HOME/state.json` stores non-private session names, program basenames, sizes, parent relationships and the corresponding layout. Only agent sessions include the directory and conversation ID. `save_screen=yes` additionally saves up to 16 KiB of screen text per non-private session. The default is off. A metadata-only `recovery.json` mirrors the same sessions, not earlier revisions. Both files use a flushed temporary file and atomic rename. A failed save is reported and retried. Loading validates the session list and layout before writing; unreadable or unsupported versions are not silently replaced.
 
-On startup the daemon imports legacy snapshots without retaining argv. Restored sessions start as exited. `resume` only constructs `claude --resume`, `codex resume`, `pi --session` or `pi --resume`. An exec failure is reported over a close-on-exec socket so the original record remains available for retry.
+On startup the daemon imports legacy snapshots without retaining argv. Restored sessions start as exited. `resume` only constructs `claude --resume`, `codex resume --no-daemon`, `pi --session` or `pi --resume`. An exec failure is reported over a close-on-exec socket so the original record remains available for retry.
 
 Screen snapshots still begin with the same header. Flag bit 8 means bracketed paste is on. A trailing `u16` after the cells is the pane mouse mode. Older readers that stop after the cells still decode the screen.
 

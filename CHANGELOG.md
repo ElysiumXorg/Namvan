@@ -6,6 +6,8 @@
 - `list` and `info` show program names without arguments, working directories or conversation IDs, including in JSON output.
 - Choose saved conversations individually. Failed launches keep the original session available for retry.
 - Keep pi dialogs waiting past the 20-second fallback timeout and resume pi in the directory where the conversation started, including after `cd` on macOS.
+- Ignore Codex hooks from outside the session, use `--no-daemon` for bare Codex launches and resume, and keep the conversation directory after the shell moves.
+- Submit Codex prompts with bracketed paste and Enter, wait past session startup, and distinguish Codex help from prompts that need input.
 - Recover layout and session metadata from `recovery.json` and report save errors while retrying.
 - Share process detection across sessions, check quiet shells less often and reuse prompt matches until the screen changes.
 

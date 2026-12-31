@@ -578,7 +578,9 @@ impl Daemon {
                     if let Some(s) = self.sessions.get_mut(&name) {
                         s.last_user_input = Some(Instant::now());
                     }
-                    self.queue_pty_in(&name, &frame.payload);
+                    if self.queue_pty_in(&name, &frame.payload) {
+                        self.note_submit(&name, &frame.payload);
+                    }
                 }
             }
             proto::KIND_RESIZE => {
@@ -680,7 +682,7 @@ impl Daemon {
             self.reply(fd, proto::err(id, "session limit reached"));
             return;
         }
-        let cmd = match req.get("cmd").and_then(Value::as_array) {
+        let mut cmd = match req.get("cmd").and_then(Value::as_array) {
             Some(items) if !items.is_empty() => {
                 let mut cmd = Vec::new();
                 for item in items {
@@ -699,6 +701,12 @@ impl Daemon {
                 return;
             }
         };
+        // A shared Codex server can run another PTY's hooks under the first
+        // session's environment. Leave explicit arguments and shell input alone.
+        let program = program_name(&cmd[0]);
+        if cmd.len() == 1 && program == "codex" {
+            cmd.push("--no-daemon".into());
+        }
         let mut name = req
             .get("name")
             .and_then(Value::as_str)
@@ -795,7 +803,7 @@ impl Daemon {
             parent: parent
                 .clone()
                 .or_else(|| saved.and_then(|s| s.parent.clone())),
-            program: program_name(&cmd[0]),
+            program,
             private,
             direct_agent,
             screen_prompt: None,
@@ -941,7 +949,12 @@ impl Daemon {
         if let Some(s) = self.sessions.get_mut(name) {
             s.last_user_input = Some(Instant::now());
         }
-        let data = self.submit_bytes(name, data);
+        let raw = req.get("raw").and_then(Value::as_bool).unwrap_or(false);
+        let data = if raw {
+            data
+        } else {
+            self.submit_bytes(name, data)
+        };
         if !self.queue_pty_in(name, &data) {
             self.reply(fd, proto::err(id, "session input buffer full"));
             return;
@@ -1366,9 +1379,9 @@ impl Daemon {
             if !bytes.ends_with(b"\n") && !bytes.ends_with(b"\r") {
                 bytes.push(b'\n');
             }
-            bytes = self.submit_bytes(&to, bytes);
             let safe = req.get("safe").and_then(Value::as_bool).unwrap_or(false);
             if safe {
+                self.detect_for_input(&to);
                 let Some(s) = self.sessions.get_mut(&to) else {
                     self.reply(fd, proto::err(id, "target session not found"));
                     return;
@@ -1377,11 +1390,14 @@ impl Daemon {
                     self.reply(fd, proto::err(id, "safe input queue full"));
                     return;
                 }
+                // Format once at delivery, after the terminal has become ready.
                 s.pending_input.push_back(bytes);
-            } else if !self.queue_pty_in(&to, &bytes) {
-                self.reply(fd, proto::err(id, "target input buffer full"));
-                return;
             } else {
+                let bytes = self.submit_bytes(&to, bytes);
+                if !self.queue_pty_in(&to, &bytes) {
+                    self.reply(fd, proto::err(id, "target input buffer full"));
+                    return;
+                }
                 self.note_submit(&to, &bytes);
             }
         } else if !self.enqueue_mail(&to, &from, "user", "mailbox", &body) {
@@ -1440,7 +1456,7 @@ impl Daemon {
             self.reply(fd, proto::err(id, "session is required"));
             return;
         };
-        let Some(state) = req
+        let Some(mut state) = req
             .get("state")
             .and_then(Value::as_str)
             .and_then(Status::parse)
@@ -1465,27 +1481,49 @@ impl Daemon {
             _ => "manual",
         };
         if source == "hook" {
-            if let Some(agent) = req.get("agent").and_then(Value::as_str) {
-                let agent = match agent {
-                    "claude" => Some("claude"),
-                    "codex" => Some("codex"),
-                    "pi" => Some("pi"),
-                    _ => None,
-                };
-                if let Some(agent) = agent {
-                    self.state_dirty |= !s.private && s.agent != Some(agent);
-                    s.agent = Some(agent);
+            let agent = match req.get("agent").and_then(Value::as_str) {
+                Some("claude") => Some("claude"),
+                Some("codex") => Some("codex"),
+                Some("pi") => Some("pi"),
+                _ => None,
+            };
+            if agent == Some("codex") {
+                // setsid() makes the spawned PID the PTY session leader. A
+                // stale name from a detached server is not evidence of origin.
+                if s.run != RunState::Running
+                    || req.get("hook_sid").and_then(Value::as_i64) != Some(i64::from(s.pid))
+                {
+                    self.reply(fd, proto::ok(id));
+                    return;
                 }
+                // Codex starts its session lazily, after the first Enter. This
+                // notification must not release idle waiters for that turn.
+                if req.get("initial").and_then(Value::as_bool) == Some(true)
+                    && s.last_submit.is_some()
+                {
+                    state = Status::Working;
+                } else if matches!(state, Status::Idle | Status::Done) {
+                    s.last_submit = None;
+                }
+            }
+            if let Some(agent) = agent {
+                self.state_dirty |= !s.private && s.agent != Some(agent);
+                s.agent = Some(agent);
             }
             if let Some(id) = req.get("agent_session").and_then(Value::as_str) {
                 if !s.private
                     && persist::safe_session_id(id)
                     && s.agent_session.as_deref() != Some(id)
                 {
-                    // The shell can change directory before launching pi and
-                    // again before the next checkpoint. Capture it with the ID.
-                    if s.agent == Some("pi") {
-                        if let Some(cwd) = live_cwd(s.pid) {
+                    // Bind the directory to the conversation, not to wherever
+                    // the shell happens to be at the next checkpoint.
+                    if matches!(agent, Some("pi" | "codex")) {
+                        let reported = req.get("cwd").and_then(Value::as_str).filter(|cwd| {
+                            agent == Some("codex")
+                                && Path::new(cwd).is_absolute()
+                                && !cwd.contains('\0')
+                        });
+                        if let Some(cwd) = reported.map(str::to_owned).or_else(|| live_cwd(s.pid)) {
                             s.cwd = Some(cwd);
                         }
                     }
@@ -1604,6 +1642,9 @@ impl Daemon {
     }
 
     fn wake_status_waiters(&mut self, name: &str, state: Status) {
+        if state == Status::Idle && !self.idle_settled(name) {
+            return;
+        }
         let ready = {
             let Some(s) = self.sessions.get_mut(name) else {
                 return;
@@ -1672,13 +1713,23 @@ impl Daemon {
                 continue;
             }
             let Some(agent) = s.direct_agent.or_else(|| self.scan.find(s.pid)) else {
+                // A shell can outlive a Codex child without a SessionEnd hook.
+                if s.agent == Some("codex") && s.status_source != "manual" {
+                    if s.agent_session.is_none() {
+                        s.agent = None;
+                        self.state_dirty |= !s.private;
+                    }
+                    if matches!(s.status, Status::Working | Status::Waiting) {
+                        updates.push((s.name.clone(), Status::Idle));
+                    }
+                }
                 continue;
             };
             self.state_dirty |= !s.private && s.agent != Some(agent.as_str());
             s.agent = Some(agent.as_str());
             let needs_user = *s
                 .screen_prompt
-                .get_or_insert_with(|| detect::screen_needs_user(&s.term.plain_text()));
+                .get_or_insert_with(|| detect::screen_needs_user(agent, &s.term.plain_text()));
             let recent = now < idle_at;
             if let Some(next) = Status::parse(detect::fallback_status(recent, needs_user)) {
                 if next != s.status {
@@ -2083,7 +2134,7 @@ impl Daemon {
             for w in expired_status {
                 self.reply(w.fd, proto::err(w.req_id, "status wait timed out"));
             }
-            self.wake_settled_idle(&name);
+            self.wake_status_waiters(&name, Status::Idle);
         }
     }
 
@@ -2304,9 +2355,10 @@ impl Daemon {
                 continue;
             }
             self.state_dirty |= self.save_screen && s.last_output > self.last_persist;
-            // A pi conversation's directory belongs to its ID, not to the
-            // shell that may have taken over the terminal since that report.
-            if s.agent.is_none() || (s.agent == Some("pi") && s.agent_session.is_some()) {
+            // A saved conversation must not follow later shell directory changes.
+            if s.agent.is_none()
+                || (matches!(s.agent, Some("pi" | "codex")) && s.agent_session.is_some())
+            {
                 continue;
             }
             if let Some(cwd) = live_cwd(s.pid) {
@@ -2542,9 +2594,14 @@ impl Daemon {
             }
             (Some("claude"), None) => vec!["claude".into(), "--resume".into()],
             (Some("codex"), Some(sid)) if persist::safe_session_id(sid) => {
-                vec!["codex".into(), "resume".into(), sid.to_string()]
+                vec![
+                    "codex".into(),
+                    "resume".into(),
+                    "--no-daemon".into(),
+                    sid.to_string(),
+                ]
             }
-            (Some("codex"), None) => vec!["codex".into(), "resume".into()],
+            (Some("codex"), None) => vec!["codex".into(), "resume".into(), "--no-daemon".into()],
             (Some("pi"), Some(sid)) if persist::safe_session_id(sid) => {
                 vec!["pi".into(), "--session".into(), sid.to_string()]
             }
@@ -2650,7 +2707,7 @@ impl Daemon {
         let Some(s) = self.sessions.get(name) else {
             return false;
         };
-        if s.status != Status::Idle {
+        if s.status != Status::Idle || !s.pending_input.is_empty() {
             return false;
         }
         !matches!(
@@ -2660,25 +2717,30 @@ impl Daemon {
         )
     }
 
-    fn wake_settled_idle(&mut self, name: &str) {
-        if !self.idle_settled(name) {
-            return;
+    fn detect_for_input(&mut self, name: &str) {
+        if let Some(s) = self.sessions.get_mut(name) {
+            if s.agent.is_none() {
+                s.agent = self.scan.find(s.pid).map(detect::AgentKind::as_str);
+                self.state_dirty |= !s.private && s.agent.is_some();
+            }
         }
-        self.wake_status_waiters(name, Status::Idle);
     }
 
-    /// Pi submits on carriage return. A trailing newline is Ctrl-J there, which
-    /// inserts a line instead of sending the prompt.
+    /// Format a programmatic submission for the active terminal. Raw UI and
+    /// attach input do not pass through this path.
     fn submit_bytes(&mut self, name: &str, mut data: Vec<u8>) -> Vec<u8> {
         if !matches!(data.last(), Some(b'\n' | b'\r')) {
             return data;
         }
-        let Some(s) = self.sessions.get_mut(name) else {
+        self.detect_for_input(name);
+        let Some(s) = self.sessions.get(name) else {
             return data;
         };
-        if s.agent.is_none() {
-            s.agent = self.scan.find(s.pid).map(detect::AgentKind::as_str);
-            self.state_dirty |= !s.private && s.agent.is_some();
+        if s.agent == Some("codex")
+            && s.term.bracketed_paste()
+            && (s.direct_agent.is_some() || self.scan.find(s.pid) == Some(detect::AgentKind::Codex))
+        {
+            return crate::agents::codex::submit(data);
         }
         if s.agent == Some("pi") && data.last() == Some(&b'\n') {
             let last = data.len() - 1;
