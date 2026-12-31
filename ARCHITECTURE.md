@@ -1,0 +1,208 @@
+# Architecture
+
+`namvan` is one binary with three roles: a background daemon, a CLI client, and a full-screen UI. The daemon owns PTYs, session state, terminal screen models, mailboxes, and client connections. Clients speak a local framed protocol on a Unix socket. The UI is a protocol client. It does not embed a second session engine.
+
+## Process model
+
+1. A client resolves the runtime directory (`--home`, `NAMVAN_HOME`, or `~/.namvan`).
+2. If the socket is down, the client takes `start.lock`, spawns `namvan daemon start --foreground` in a new session, and waits for the socket.
+3. The daemon binds `namvan.sock`, writes `namvan.pid`, and runs a single-threaded `poll` loop.
+4. Session processes are children of the daemon, each with its own PTY. They survive client exit.
+5. `namvan` with no arguments opens the UI on the current terminal. The UI uses one control connection for list, start, rename, stop, close, history, and layout, and one watch connection for each visible pane.
+
+The daemon is Linux/macOS only. It uses `posix_openpt` / `grantpt` / `unlockpt`, `poll`, and Unix sockets. Peer uid is checked with `SO_PEERCRED` on Linux and `getpeereid` on macOS.
+
+## Socket
+
+Path: `$NAMVAN_HOME/namvan.sock` (default `~/.namvan/namvan.sock`).
+
+Access control:
+
+- runtime directory `0700`
+- socket `0600`
+- accepted connections whose peer uid is not the daemon uid are dropped
+
+## Framing
+
+After connect, the daemon writes the line `NAMVAN 1\n`. The client writes the same line. After that handshake, every message is a frame:
+
+```text
+u32be payload_len
+u8    kind
+u8    payload[payload_len]
+```
+
+`payload_len` is at most 4 MiB.
+
+| Kind | Value | Payload |
+| --- | --- | --- |
+| Request | 1 | UTF-8 JSON object |
+| Response | 2 | UTF-8 JSON object |
+| Event | 3 | UTF-8 JSON object |
+| PTY out | 4 | raw bytes from a session |
+| PTY in | 5 | raw bytes to the watched or attached session |
+| Resize | 6 | `u16be rows` + `u16be cols` |
+| Detach | 7 | empty |
+| Screen | 8 | binary terminal snapshot |
+
+JSON uses objects, arrays, strings, integers, booleans, and null. Floats are rejected.
+
+Every request carries an integer `id` and a string `op`. Every response echoes `id` and sets `ok`. Failures set `ok` to false and `error` to a string.
+
+## Operations
+
+| `op` | Purpose |
+| --- | --- |
+| `ping` | Liveness; returns daemon `pid` and session count |
+| `start` | Create a session. Fields: `name`, `cmd` (string array), optional `parent`, `cwd`, `cols`, `rows` |
+| `list` | All sessions |
+| `info` | One session by `name` |
+| `read` | Recent raw output. `name`, optional `max_bytes`. Response `data_b64` |
+| `send` | Write bytes to a session. `name` and `data_b64` or `data` |
+| `attach` | Become the interactive client for `name`. Optional `rows`, `cols` |
+| `follow` | Stream live PTY output for `name` without taking input |
+| `watch` | UI attach. Resizes the session, replies, then sends a `Screen` snapshot. Later PTY output is sent as PTY-out frames |
+| `screen` | Plain text of the current terminal screen |
+| `history` | Terminal scrollback. `name`, `offset`, `count`. Replies, then sends a `Screen` frame of those lines |
+| `rename` | `name` and `new_name` |
+| `stop` | Stop a session. `name`, optional `force` |
+| `shutdown` | Stop sessions and exit the daemon |
+| `msg_send` | `from`, `to`, `body`, `deliver` = `mailbox` or `input`. Optional `safe` queues input until the target is quiet |
+| `msg_recv` | `session`, optional `wait_ms`. Response `message` or null |
+| `status` | `session`, `state` = `working` \| `waiting` \| `idle` \| `done`. Optional `source` = `manual`, `hook`, or `fallback` |
+| `seen` | Clear the unread marker for `name` |
+| `wait_status` | Hold the response until `name` reaches `status`, or `timeout_ms` expires |
+| `subscribe` | Keep the connection open and receive events |
+| `layout_get` | Return the saved tab and pane tree, or null |
+| `layout_set` | Replace the saved layout after validating it |
+| `close` | Remove an exited session and drop it from the layout |
+| `prune` | Remove exited sessions with no agent or agent session id, update the layout, and return the `removed` count |
+
+Session records include `name`, `pid`, `state`, `status`, `exit_code`, `parent`, `cmd`, `cols`, `rows`, `mailbox`, `unread`, `status_source`, `agent`, `age_secs`, and `status_secs`.
+
+A successful `start` injects `NAMVAN`, `NAMVAN_SESSION`, `NAMVAN_PARENT`, `NAMVAN_HOME`, and `NAMVAN_SOCK` into the child.
+
+## Terminal state
+
+Each session has a terminal model beside the raw byte ring. PTY output is applied to that model as it arrives. The model keeps:
+
+- a cell grid with character, width, foreground, background, and attributes
+- cursor position and visibility
+- the alternate screen used by full-screen programs
+- application cursor mode
+- scrollback lines, capped by line count and a byte budget
+
+A `watch` client receives the current grid as a `Screen` frame, then live bytes. The UI applies those live bytes to a local copy of the same model. Reattach therefore restores the screen from state, not by replaying the raw byte history.
+
+Resize updates the PTY and the model. When the new height still contains the cursor, the top of the screen is kept and blank or trailing rows are dropped from the bottom. Watch clients then receive a fresh snapshot.
+
+The model answers cursor-position reports by writing the reply back to the PTY, so programs that query the terminal keep working while no UI is attached.
+
+## Attach, follow, and watch
+
+After a successful `attach` response, the daemon replays raw scrollback as PTY-out frames, then live output. The client sends PTY-in, resize, and detach frames. Only one attach client may own a session. If that client disconnects, the session keeps running.
+
+`follow` is read-only. `read --follow` uses it.
+
+`watch` is the UI path. Several watchers may observe a session. Watch does not replay raw bytes. Detach, or closing the watch connection, leaves the session running.
+
+While attached, ordinary requests on that connection are rejected. The UI avoids that by keeping control requests on a separate connection.
+
+## UI
+
+The UI draws a tab bar, a framed sidebar, framed panes, and a short footer. The default sidebar is 30 columns. Each pane's session is resized to the inside of its frame, with one column of padding on each side. `Ctrl-B` is the prefix for session and layout commands. Unprefixed keys go to the focused pane. The sidebar groups attention, running sessions, and exited sessions, keeps children under their parent, and spells out the status word.
+
+A layout is a list of tabs. Each tab is a tree of splits and session leaves, at most 8 tabs and 4 panes. `layout_get` and `layout_set` store that tree in daemon memory. Rename, close, and prune update it. The tree survives UI detach and is restored from the saved state after a daemon restart. The UI opens one watch per visible pane and sends keys only to the focused pane.
+
+The sidebar can be collapsed, widened, or narrowed. Below 64 columns it hides. Night and day themes recolor chrome and default pane colors. Overlays share one frame, padding, title, and key footer. Mouse clicks select tabs, sessions, and panes. Right-click opens a menu clamped to the screen. Dragging a split or the sidebar edge resizes it.
+
+The UI redraws when input, session output, a list change, or the one-second clock says the screen is stale. Scroll mode asks the daemon for history lines and paints those cells. Leaving scroll mode returns to the live grid.
+
+The UI requires a terminal. It is not a separate binary.
+
+## Messaging and status
+
+Each session has a bounded mailbox. `msg_recv` pops the oldest message. If `wait_ms` is greater than zero and the mailbox is empty, the daemon holds the response until a message arrives, the wait expires, or the session exits.
+
+`deliver=input` writes the body to the target PTY and does not enqueue a mailbox message. With `safe` set, the daemon holds that input until the user has not typed for 700 ms. If the target is a detected Claude Code, Codex, or pi session, safe input also waits until the session is `waiting`, `idle`, or `done`. For pi, a trailing newline is sent as a carriage return so the prompt is submitted. `--force` skips the queue.
+
+When a child exits, the daemon enqueues a mailbox message on the parent:
+
+```json
+{"kind":"child_exit","from":"child","to":"parent","body":"child 'child' exited with code 0"}
+```
+
+Status is stored on the session and shown by `list` and the UI. Process exit sets status to `done` and marks the session unread. Selecting a session in the UI sends `seen`.
+
+## Agent detection
+
+Per-agent modules map official hook events onto namvan status:
+
+- `src/agents/claude.rs` for Claude Code
+- `src/agents/codex.rs` for Codex, including the legacy `notify` payload `type: agent-turn-complete`
+- `src/agents/pi.rs` for pi extension events and process names
+- `src/agents/detect.rs` for process-tree and screen fallback
+- `src/agents/setup.rs` for opt-in hook and extension installation
+
+`namvan hook claude`, `namvan hook codex`, and `namvan hook pi` are the commands those integrations run. They need `NAMVAN_SESSION`, send `status` with `source=hook`, print nothing, and exit 0 if the payload, session, or daemon is missing.
+
+Claude mappings include `UserPromptSubmit` and tool events as `working`, `PermissionRequest` and attention notifications as `waiting`, `Stop` as `idle`, and `SessionEnd` as `done`. Codex mappings follow the same shape, with `PermissionRequest` as `waiting` and `Stop` as `idle`. Pi mappings use `before_agent_start`, `agent_start`, and `tool_execution_start` as `working`, `ui_prompt_start` as `waiting`, and `agent_settled` as `idle`. A pi process exit marks the session `done`.
+
+When no hook has reported for 20 seconds, the daemon checks whether the session command or a descendant process looks like `claude`, `codex`, or `pi`. A pi npm install is recognized from `pi-coding-agent` in the command line. On Linux that walk reads `/proc`. On macOS it reads `ps`. Recent output within 6 seconds counts as `working`. A permission phrase on the visible screen counts as `waiting`. Otherwise the fallback status is `idle`.
+
+Hook setup is never automatic. `namvan agents setup` runs only for agents on `PATH`. It merges hook groups into the user Claude settings and Codex `hooks.json`, and writes the pi extension under the pi agent directory. It backs up each file it changes, and does not remove hooks or extensions the user already had. `namvan agents uninstall` removes only commands that contain the namvan hook marker and a pi extension that contains the namvan marker.
+
+A session started with a parent may have at most 8 live children. `namvan wait NAME --until STATUS` uses `wait_status`. After a prompt is submitted to a detected agent, waiting for `idle` does not return the idle status from before that prompt. It waits until the agent reports again, or until a short grace period ends and the session is still idle.
+
+## Events
+
+A client that sends `subscribe` receives event frames for the life of the connection:
+
+| `event` | When |
+| --- | --- |
+| `session_started` | A session was created |
+| `session_exited` | A session process exited |
+| `session_status` | A session reported a new status |
+| `session_renamed` | A session was renamed |
+| `message` | A message was sent |
+| `daemon_stopping` | The daemon began shutdown |
+
+Attach and follow clients also receive `session_exited` for the session they are watching.
+
+## Memory bounds
+
+| Resource | Cap |
+| --- | --- |
+| Raw scrollback per session | 512 KiB by default, `NAMVAN_SCROLLBACK_BYTES` |
+| Terminal history per session | 2000 lines and 4 MiB by default |
+| Client outbound queue | 2 MiB; overflow disconnects that client |
+| Client inbound buffer | 4 MiB + 16 bytes |
+| PTY input queue per session | 64 KiB |
+| Mailbox | 32 messages and 32 KiB of bodies |
+| Sessions / clients | 32 / 32 |
+| Live children per parent | 8 |
+| Queued safe input messages | 8 |
+
+The daemon always drains PTY output into the raw ring and the terminal model, even if no client is reading. Each poll cycle reads at most 32 KiB from one PTY so a flood cannot starve other clients. A stalled client fills its outbound queue and is disconnected. The session continues.
+
+## Extending
+
+Keep the daemon core as the owner of PTYs, sessions, terminal state, and the socket. Add a feature as a client that:
+
+1. Connects to the socket and completes the `NAMVAN 1` handshake.
+2. Sends requests, watches a session, or `subscribe`s and reads events.
+3. Uses `NAMVAN_SESSION` when it runs inside a session.
+
+Unknown ops already return an error, so old clients stay compatible if they ignore unknown response fields.
+
+## Saved state
+
+The daemon checkpoints session starts, exits, renames, removals and layout changes immediately. A timer batches agent and size changes and checks for new screen output and Linux working-directory changes. The daemon skips idle checkpoints and does not replace a byte-identical snapshot.
+
+`$NAMVAN_HOME/state.json` stores the layout and, for each session, the name, command, working directory, agent, agent session id, size, and a bounded plain-text screen. The daemon writes a temporary file, flushes it, and renames it over the previous file. On startup it restores those records as exited sessions and restores the layout. It does not spawn the saved commands. `resume` starts only `claude --resume`, `codex resume`, or `pi --session`, in the saved working directory. If a pi session id was not recorded, resume starts `pi --resume`.
+
+Screen snapshots still begin with the same header. Flag bit 8 means bracketed paste is on. A trailing `u16` after the cells is the pane mouse mode. Older readers that stop after the cells still decode the screen.
+
+The handshake stays `NAMVAN 1`. `ping` also returns the daemon version. A client whose version does not match refuses to continue and asks for a daemon restart.
+
+Windows, remote machines, and a plugin system are out of scope.

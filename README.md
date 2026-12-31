@@ -1,0 +1,209 @@
+# Namvan
+
+`namvan` is a small local daemon, CLI, and full-screen terminal UI for running several command-line programs in real PTYs. Sessions keep running when the UI detaches. The UI is a client of the same Unix-socket protocol as the CLI.
+
+Linux and macOS. One binary. The only dependency is `libc`.
+
+Namvan is based on Tilik 0.2.0. The original [MIT license](LICENSE) applies.
+
+## Quick start
+
+From the unpacked binary package for your platform:
+
+```sh
+./install.sh
+namvan doctor
+namvan
+```
+
+`install.sh` copies the binary to `~/.local/bin/namvan` and installs bash and zsh completions. It does not start the daemon. If `~/.local/bin` is not on `PATH`, add it. Remove the binary and completions with `./uninstall.sh`. Saved state in `~/.namvan` stays unless you pass `--purge`.
+
+To try it from source without installing anything:
+
+```sh
+cargo run --locked
+```
+
+The installer uses a packaged binary or `target/release/namvan`. It never starts a compiler.
+
+Open the UI with `namvan`. `Ctrl-B` then `n` starts a session. `Ctrl-B` then `d` detaches. Sessions keep running.
+
+## Runtime directory
+
+By default the daemon keeps its socket, pid file, lock, log, saved state, and settings in `~/.namvan`. Override with `--home DIR` or `NAMVAN_HOME`. The directory is mode `0700` and the socket is mode `0600`. Connections from another uid are rejected.
+
+Any client command, including the UI, starts the daemon if it is not already running. If a newer client finds an older daemon, it asks you to run `namvan daemon stop` and start again.
+
+## Full-screen UI
+
+The tab bar names each tab, fills the active tab, and ends with `+`. The sidebar title is `sessions`. Items use two lines: the name, then a muted status and agent. Children stay indented under their parent. Every pane has a thin frame and a title in that frame. The focused pane uses the accent color. An unfocused title stays readable. The footer stays short: mode, session, `Ctrl-B commands`, and `? help`.
+
+Keyboard:
+
+| Keys | Action |
+| --- | --- |
+| Type normally | Send keys to the focused pane |
+| `Ctrl-B` then `n` | Create a session |
+| `Ctrl-B` then `j` / `k` | Next / previous session |
+| `Ctrl-B` then `a` | Jump to the next session that is waiting or unread |
+| `Ctrl-B` then `r` | Rename the selected session |
+| `Ctrl-B` then `x` | Stop the selected session, after confirmation |
+| `Ctrl-B` then `X` | Close an exited session and remove it from the list |
+| `Ctrl-B` then `[` | Scroll history. `k` / `j` or Page Up / Page Down move. `Esc` returns to live output |
+| `Ctrl-B` then `c` | New tab |
+| `Ctrl-B` then `%` | Split the focused pane side by side |
+| `Ctrl-B` then `"` | Split the focused pane stacked |
+| `Ctrl-B` then `o` | Focus the next pane |
+| `Ctrl-B` then `w` | Close the focused pane, or the tab if it is the last pane |
+| `Ctrl-B` then `{` / `}` | Resize the split |
+| `Ctrl-B` then `b` | Collapse or expand the sidebar |
+| `Ctrl-B` then `<` / `>` | Narrow or widen the sidebar |
+| `Ctrl-B` then `t` | Switch between the night and day themes |
+| `Ctrl-B` then `:` | Command palette |
+| `Ctrl-B` then `?` | Help overlay |
+| `Ctrl-B` then `d` or `q` | Detach. Sessions keep running |
+
+If a split has no spare session, namvan starts a new shell in the new pane.
+
+Click a tab, the `+` button, or a sidebar row. Click a pane to focus it. Right-click opens a menu. Drag the sidebar edge or a split to resize. The mouse wheel enters scrollback, unless the focused program has asked for mouse reporting. In that case the wheel and clicks go to the program. Hold Shift to use the terminal's own selection and copy. On a narrow terminal the sidebar starts collapsed; `Ctrl-B b` opens it again.
+
+The day theme recolors the whole screen, including pane text that used the terminal default colors.
+
+## Settings
+
+Main settings live in `$NAMVAN_HOME/config`:
+
+```
+theme=night
+icons=unicode
+confirm_stop=yes
+sidebar=30
+shell=
+resume=ask
+```
+
+`theme` is `night` or `day`. `icons` is `unicode` or `nerd`. `shell` is the command used when a new session has an empty command; empty means `$SHELL`. `resume=ask` offers to resume saved Claude Code, Codex, and pi conversations after a restart. `resume=no` skips that prompt. The settings panel still writes this file. An older `ui.conf` is still read.
+
+## Recovery
+
+The daemon saves the layout, commands, working directories and last screen text to `$NAMVAN_HOME/state.json`. Screen text and arguments may contain sensitive data. The daemon skips idle writes. When data changes, it flushes a temporary file and replaces the previous snapshot.
+
+Use `namvan list` to review sessions. `namvan prune` removes exited sessions except those with an agent or saved agent ID. This discards their saved screens and removes their panes. Use `namvan close NAME` to remove a specific exited session, including a conversation.
+
+When the background daemon starts, a nonempty `namvan.log` becomes `namvan.log.previous`, replacing the previous diagnostic log. Agent setup and guide installation reuse identical backups rather than making a new copy of the same contents.
+
+After a daemon restart or reboot, namvan restores the layout and the saved screen text. It does not rerun the saved commands. Shells and other programs come back as exited sessions. If a saved session was Claude Code, Codex, or pi, the UI asks whether to resume those conversations. Resume runs `claude --resume`, `codex resume`, or `pi --session`, with the saved session id when a hook or the pi extension recorded one. If pi has no saved id, resume runs `pi --resume`. Resume starts the agent in the saved working directory and does not replay the original flags.
+
+```sh
+namvan resume NAME
+```
+
+## Font
+
+The UI is spaced for OpenMono Nerd, where every glyph is one cell. A terminal program cannot change the terminal font. `namvan font` prints the official download and the settings for Ghostty, kitty, WezTerm, Alacritty, and iTerm2. `namvan font install` downloads that release and installs it for the current user. The font is not embedded in the namvan binary.
+
+The default status marks are a safe Unicode set. Set `icons=nerd` in the config file, or switch icons in the settings panel, to use the Nerd icon set. Waiting stays `!` in both sets.
+
+## Agent status
+
+Claude Code, Codex, and pi sessions can update `working`, `waiting`, `idle`, and `done` without a manual `namvan status` call.
+
+```sh
+namvan agents setup
+namvan agents status
+namvan agents uninstall
+```
+
+`setup` only touches agents that are installed. It adds namvan hook commands to `~/.claude/settings.json` and to `$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`. For pi it writes `<agent-dir>/extensions/namvan.js`, where the agent directory is `$PI_CODING_AGENT_DIR` or `~/.pi/agent`. It leaves existing hooks, extensions, and other settings in place, writes a backup beside each changed file, and can be run again without duplicating the namvan hooks. `uninstall` removes only the namvan hook groups and the namvan pi extension. Codex asks you to trust new hooks with `/hooks` before they run. `setup` and `doctor` do not create config or print notes for an agent that is not installed.
+
+The hook command is `namvan hook claude`, `namvan hook codex`, or `namvan hook pi`. It reads the official JSON payload, including `session_id`, prints nothing, and exits successfully even if namvan is not running. The pi extension does nothing unless `NAMVAN_SESSION` is set, and it ignores errors if namvan is down.
+
+Pi reports `working` while a run is in progress, `waiting` while an extension dialog is open, and `idle` when the run settles. A finished pi process is `done`.
+
+If hooks or the extension are not installed, namvan still looks for a `claude`, `codex`, or `pi` process in the session, including pi started from a shell and pi installed through npm or as a standalone binary. It then uses recent terminal output plus a few permission phrases on the screen. A hook report wins over that fallback for 20 seconds.
+
+`namvan send` and `namvan msg send --input` submit a pi prompt with Enter. After a prompt is submitted, `namvan wait --until idle` waits for that turn to finish instead of returning the idle status from before the prompt.
+
+## Collaboration guide
+
+```sh
+namvan guide
+namvan guide install
+namvan guide uninstall
+```
+
+`guide install` writes the skill for the agents that are installed: `~/.claude/skills/namvan/SKILL.md` for Claude Code, and `~/.agents/skills/namvan/SKILL.md` for pi and Codex. Pi loads that shared skill directory. `uninstall` removes a skill only if it still matches the shipped text, including an older copy under `~/.codex/skills/namvan/SKILL.md`. The guide shows how to start a helper with `pi`.
+
+## CLI
+
+```sh
+namvan --version
+namvan doctor
+namvan completions bash
+namvan daemon start
+namvan daemon status
+namvan ping
+namvan daemon stop
+
+namvan start --name alpha -- sh
+namvan list
+namvan read alpha
+namvan screen alpha
+namvan send alpha -- echo hello
+namvan rename alpha beta
+namvan attach alpha          # detach with Ctrl-\
+namvan stop alpha
+namvan close alpha
+namvan resume alpha
+namvan wait alpha --until idle
+```
+
+`start` runs the command directly. Use `sh -c '...'` when you want a shell. If `--name` is omitted, the daemon assigns `s1`, `s2`, and so on.
+
+Sessions keep running when the client detaches, exits, or is killed. A daemon restart ends those processes and restores them as saved sessions.
+
+### Inside a session
+
+Each session process gets `NAMVAN_SESSION`, `NAMVAN_PARENT`, `NAMVAN_HOME`, and `NAMVAN_SOCK`. If `TERM` is unset or `dumb`, the session gets `xterm-256color`. If `COLORTERM` is unset, the session gets `truecolor`.
+
+```sh
+namvan whoami
+namvan status working
+namvan start --name child -- sh -c '...'
+namvan msg send parent -- hello
+namvan msg recv --wait
+namvan msg send child --input -- ping
+```
+
+Mailbox delivery is the default. `--input` waits until the target has been quiet, and if the target is a detected agent it also waits until that agent is waiting, idle, or done. `--force` writes immediately.
+
+## Limits
+
+- 512 KiB of raw output per session, override with `NAMVAN_SCROLLBACK_BYTES`
+- 2000 terminal history lines per session, override with `NAMVAN_SCROLLBACK_LINES`
+- 4 MiB terminal history budget per session, override with `NAMVAN_SCROLLBACK_LINE_BYTES`
+- 2 MiB outbound queue per client; a client that stops reading is disconnected
+- 32 mailbox messages and 32 KiB of mailbox bodies per session
+- 32 live sessions and 32 clients
+- 8 live child sessions per parent
+- 8 queued safe input messages per session
+
+## Development
+
+Development and test builds share `target/` and keep incremental compilation without debug symbols. On macOS, use `taskpolicy -b` to run Cargo at background priority. For example, to check the code and run one focused test:
+
+```sh
+taskpolicy -b cargo fmt --check
+taskpolicy -b cargo check --locked --all-targets
+taskpolicy -b cargo test --locked --test release storage_prune_keeps_live_sessions_and_saved_conversations
+du -sk target
+df -k .
+```
+
+On Linux, omit `taskpolicy -b`. The disk checks do not start a build. Reuse the same working directory and its build cache across edits.
+
+CI runs formatting, Clippy and the full test suite (`cargo test --locked`), including the stalled-client stress test. While the repository is private, pushes to `main` and pull requests use Linux. A manual CI run also tests macOS. Public repositories run both automatically. Select **Build release packages** on a manual run to download Linux and macOS packages from the run's artifacts without publishing a release.
+
+## Protocol
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the socket protocol, screen snapshots, and saved state.

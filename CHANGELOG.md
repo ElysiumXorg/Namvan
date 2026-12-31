@@ -1,0 +1,28 @@
+# Changelog
+
+## Unreleased
+
+- Namvan starts from the MIT-licensed Tilik 0.2.0 source. It uses its own command, socket, environment variables, agent integrations and runtime directory.
+- Idle sessions no longer trigger periodic disk writes. `namvan prune` removes exited non-agent sessions without losing saved conversations.
+- Rotate nonempty daemon logs at startup, avoid duplicate backups, and remove temporary font files on failure.
+- Installing a package no longer starts an implicit release build. Uninstalling with `--purge` leaves unrelated files in place.
+
+## 0.2.0 (upstream)
+
+- Pi sessions are detected when pi is the session command or is started from a shell, including npm and standalone installs, and the sidebar labels them `pi`.
+- `namvan agents setup` can install a pi extension that reports `working`, `waiting`, and `idle` through pi's documented events. The extension does nothing outside namvan and does not break pi if namvan is down. Setup, status, and doctor only mention agents that are installed.
+- After a restart, namvan can resume a saved pi conversation with `pi --session` in the original working directory.
+- `namvan send` and safe `--input` submit a pi prompt with Enter. `namvan wait` works with pi status.
+- The collaboration guide can be loaded by pi from `~/.agents/skills`, and helpers can be started with `pi`.
+
+## 0.1.0 (upstream)
+
+First daily-use release.
+
+- The sidebar no longer repeats the sessions label, and gap rows keep the sidebar background.
+- Splitting a pane with no spare session starts a new shell in the new pane.
+- Unfocused pane titles and the day theme use stronger contrast.
+- Sessions, layout, and settings are saved atomically. After a daemon restart, the layout returns and namvan offers to resume Claude Code or Codex conversations. Other commands are not rerun.
+- The UI forwards bracketed paste and a pane's mouse reporting, and keeps Shift-drag available for the terminal's own selection.
+- A newer client refuses to talk to an older running daemon and asks for a restart.
+- Added a user config file, `--version`, `namvan doctor`, shell completions, and a local install and uninstall script.
