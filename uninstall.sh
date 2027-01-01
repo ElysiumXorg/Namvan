@@ -15,8 +15,8 @@ fi
 rm -f "$BINDIR/namvan"
 rm -f "$COMPDIR/completions/namvan.bash" "$COMPDIR/completions/_namvan"
 rmdir "$COMPDIR/completions" "$COMPDIR" 2>/dev/null || :
-rm -f "$HOME/.local/share/bash-completion/completions/namvan"
-rm -f "$HOME/.local/share/zsh/site-functions/_namvan"
+rm -f "$PREFIX/share/bash-completion/completions/namvan"
+rm -f "$PREFIX/share/zsh/site-functions/_namvan"
 
 if [ "${1:-}" = "--purge" ]; then
   # A custom runtime directory may also contain files not owned by Namvan.

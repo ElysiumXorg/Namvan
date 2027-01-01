@@ -75,6 +75,14 @@ jobs:
           mkdir "$package"
           cp target/release/namvan LICENSE THIRD_PARTY.md README.md ARCHITECTURE.md CHANGELOG.md install.sh uninstall.sh "$package/"
           tar -czf "$package.tar.gz" "$package"
+      - name: Test installation and removal from the archive
+        if: inputs.build_release
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]] && ! command -v zsh >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y zsh
+          fi
+          bash scripts/test_package.sh namvan-*.tar.gz
       - name: Save package
         if: inputs.build_release
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

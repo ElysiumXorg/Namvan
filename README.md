@@ -26,7 +26,11 @@ From source, build with `cargo build --locked --release` first. If you already h
 
 The installer copies the packaged binary or `target/release/namvan` to `~/.local/bin/namvan` and installs bash and zsh completions. It does not compile anything or start the daemon. Add `~/.local/bin` to `PATH` if needed, then run `namvan doctor` and open the UI with `namvan`.
 
-Remove the binary and completions with `./uninstall.sh`. Saved state in `~/.namvan` stays unless you pass `--purge`.
+You can reinstall the same version while the daemon is running. The installer replaces the binary without restarting the daemon. To install elsewhere, use the same `PREFIX` for installation and removal, for example `PREFIX="$HOME/tools" ./install.sh` and `PREFIX="$HOME/tools" ./uninstall.sh`. This moves the install paths for both the binary and shell completions, not the runtime directory.
+
+`./uninstall.sh` removes the binary and completions but keeps saved sessions and settings. To remove optional integrations too, run `namvan agents uninstall` and `namvan guide uninstall` before removing the binary.
+
+To discard saved state, finish your sessions, run `namvan daemon stop`, then `./uninstall.sh --purge`. Purge refuses to run while the daemon socket exists. It removes known Namvan files, leaves unrelated files in place and removes the default directory only if empty. If you use a custom runtime directory, set `NAMVAN_HOME` for both commands. Purge leaves a custom directory untouched if it has no `namvan.log`.
 
 ## Runtime directory
 
@@ -228,7 +232,7 @@ df -k .
 
 On Linux, omit `taskpolicy -b`. The disk checks do not start a build. Reuse the same working directory and its build cache across edits.
 
-CI runs formatting, Clippy and the full test suite (`cargo test --locked`), including the stalled-client stress test. While the repository is private, pushes to `main` and pull requests use Linux. A manual CI run also tests macOS. Public repositories run both automatically. Select **Build release packages** on a manual run to download Linux and macOS packages from the run's artifacts without publishing a release.
+CI runs formatting, Clippy and the full test suite (`cargo test --locked`), including the stalled-client stress test. While the repository is private, pushes to `main` and pull requests use Linux. A manual CI run also tests macOS. Public repositories run both automatically. Select **Build release packages** on a manual run to build Linux and macOS packages without publishing a release. Before upload, `scripts/test_package.sh` unpacks each archive and tests installation, bash and zsh completions, reinstallation with a live session, recovery after uninstall, and selective purge. The packages are available as run artifacts.
 
 ### Checking changes before sharing them
 

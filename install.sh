@@ -6,6 +6,8 @@ ROOT=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 PREFIX=${PREFIX:-"$HOME/.local"}
 BINDIR="$PREFIX/bin"
 COMPDIR="$PREFIX/share/namvan/completions"
+BASHDIR="$PREFIX/share/bash-completion/completions"
+ZSHDIR="$PREFIX/share/zsh/site-functions"
 
 if [ "${1:-}" = "--uninstall" ]; then
   exec "$ROOT/uninstall.sh"
@@ -21,16 +23,21 @@ else
   exit 1
 fi
 
-mkdir -p "$BINDIR" "$COMPDIR"
-cp "$BIN" "$BINDIR/namvan"
-chmod 755 "$BINDIR/namvan"
-"$BINDIR/namvan" completions bash > "$COMPDIR/namvan.bash"
-"$BINDIR/namvan" completions zsh > "$COMPDIR/_namvan"
+# Never overwrite the executable a running daemon has mapped. Generate both
+# completions with the new binary before replacing the installed one by rename.
+mkdir -p "$BINDIR"
+stage=$(mktemp -d "$BINDIR/.namvan.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cp "$BIN" "$stage/namvan"
+chmod 755 "$stage/namvan"
+"$stage/namvan" completions bash > "$stage/namvan.bash"
+"$stage/namvan" completions zsh > "$stage/_namvan"
 
-mkdir -p "$HOME/.local/share/bash-completion/completions"
-cp "$COMPDIR/namvan.bash" "$HOME/.local/share/bash-completion/completions/namvan"
-mkdir -p "$HOME/.local/share/zsh/site-functions"
-cp "$COMPDIR/_namvan" "$HOME/.local/share/zsh/site-functions/_namvan"
+mkdir -p "$COMPDIR" "$BASHDIR" "$ZSHDIR"
+mv -f "$stage/namvan.bash" "$stage/_namvan" "$COMPDIR/"
+cp "$COMPDIR/namvan.bash" "$BASHDIR/namvan"
+cp "$COMPDIR/_namvan" "$ZSHDIR/_namvan"
+mv -f "$stage/namvan" "$BINDIR/"
 
 echo "installed $BINDIR/namvan"
 echo "completions: $COMPDIR"
