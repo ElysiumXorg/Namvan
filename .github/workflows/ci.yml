@@ -73,7 +73,7 @@ jobs:
           target/release/namvan --version
           package="namvan-$(rustc -vV | awk '/^host:/ {print $2}')"
           mkdir "$package"
-          cp target/release/namvan LICENSE README.md CHANGELOG.md install.sh uninstall.sh "$package/"
+          cp target/release/namvan LICENSE THIRD_PARTY.md README.md ARCHITECTURE.md CHANGELOG.md install.sh uninstall.sh "$package/"
           tar -czf "$package.tar.gz" "$package"
       - name: Save package
         if: inputs.build_release

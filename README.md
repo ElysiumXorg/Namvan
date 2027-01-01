@@ -2,37 +2,37 @@
 
 `namvan` is a small local daemon, CLI, and full-screen terminal UI for running several command-line programs in real PTYs. Sessions keep running when the UI detaches. The UI is a client of the same Unix-socket protocol as the CLI.
 
-Linux and macOS. One binary. The only dependency is `libc`.
+Linux and macOS. One binary. The only external Rust crate is `libc`.
 
-Namvan is based on Tilik 0.2.0. The original [MIT license](LICENSE) applies.
+Namvan is based on Tilik 0.2.0. The original [MIT license](LICENSE) applies. See also the [third-party notices](THIRD_PARTY.md).
 
 ## Quick start
 
-From the unpacked binary package for your platform:
-
-```sh
-./install.sh
-namvan doctor
-namvan
-```
-
-`install.sh` copies the binary to `~/.local/bin/namvan` and installs bash and zsh completions. It does not start the daemon. If `~/.local/bin` is not on `PATH`, add it. Remove the binary and completions with `./uninstall.sh`. Saved state in `~/.namvan` stays unless you pass `--purge`.
-
-To try it from source without installing anything:
+With Rust and Cargo installed, run the UI from the repository root without installing Namvan:
 
 ```sh
 cargo run --locked
 ```
 
-The installer uses a packaged binary or `target/release/namvan`. It never starts a compiler.
+Press `Ctrl-B` then `n` to start a session and `Ctrl-B` then `d` to detach. Sessions keep running. Run the same command again to reconnect. For the CLI examples below, use `./target/debug/namvan` in place of `namvan`.
 
-Open the UI with `namvan`. `Ctrl-B` then `n` starts a session. `Ctrl-B` then `d` detaches. Sessions keep running.
+### Install for your user account
+
+From source, build with `cargo build --locked --release` first. If you already have an unpacked binary package for your platform, skip the build. From the repository or package root:
+
+```sh
+./install.sh
+```
+
+The installer copies the packaged binary or `target/release/namvan` to `~/.local/bin/namvan` and installs bash and zsh completions. It does not compile anything or start the daemon. Add `~/.local/bin` to `PATH` if needed, then run `namvan doctor` and open the UI with `namvan`.
+
+Remove the binary and completions with `./uninstall.sh`. Saved state in `~/.namvan` stays unless you pass `--purge`.
 
 ## Runtime directory
 
-By default the daemon keeps its socket, pid file, lock, log, saved state, and settings in `~/.namvan`. Override with `--home DIR` or `NAMVAN_HOME`. The directory is mode `0700` and the socket is mode `0600`. Connections from another uid are rejected.
+By default the daemon keeps its socket, pid file, lock, log, saved state, and settings in `~/.namvan`. To override it, point `--home DIR` or `NAMVAN_HOME` at a dedicated directory. Namvan sets the directory mode to `0700` and the socket mode to `0600`. Connections from another uid are rejected.
 
-Any client command, including the UI, starts the daemon if it is not already running. If a newer client finds an older daemon, it asks you to run `namvan daemon stop` and start again.
+The UI and session commands start the daemon on demand. `namvan doctor` and `namvan daemon status` can check it without starting it. If the client and daemon versions differ, finish live work before running `namvan daemon stop`: it stops all sessions.
 
 ## Full-screen UI
 
@@ -114,6 +114,10 @@ After a restart, saved sessions come back as exited. No command is rerun automat
 namvan resume NAME
 ```
 
+### Sharing diagnostics
+
+For a public issue, include `namvan --version`, your OS and a minimal example with dummy data. `namvan doctor`, `namvan whoami` and `namvan agents status` can print local paths. Redact them before sharing. Keep your runtime directory, agent backups and raw terminal output private.
+
 ## Font
 
 The UI is spaced for OpenMono Nerd, where every glyph is one cell. A terminal program cannot change the terminal font. `namvan font` prints the official download and the settings for Ghostty, kitty, WezTerm, Alacritty, and iTerm2. `namvan font install` downloads that release and installs it for the current user. The font is not embedded in the namvan binary.
@@ -162,29 +166,21 @@ namvan guide uninstall
 
 ## CLI
 
-```sh
-namvan --version
-namvan doctor
-namvan completions bash
-namvan daemon start
-namvan daemon status
-namvan ping
-namvan daemon stop
+Start a process that reads one line, rename the session, then send it a message. `wait` prints the exit code. The output is still available until you close the session.
 
-namvan start --name alpha -- sh
+```sh
+namvan start --name alpha -- sh -c 'read -r line; echo "received: $line"'
 namvan list
-namvan read alpha
-namvan screen alpha
-namvan send alpha -- echo hello
 namvan rename alpha beta
-namvan attach alpha          # detach with Ctrl-\
-namvan stop alpha
-namvan close alpha
-namvan resume alpha
-namvan wait alpha --until idle
+namvan send beta -- hello
+namvan wait beta
+namvan read beta
+namvan close beta
 ```
 
 `start` runs the command directly. Use `sh -c '...'` when you want a shell. If `--name` is omitted, the daemon assigns `s1`, `s2`, and so on.
+
+Use `namvan screen NAME` to inspect the current screen or `namvan attach NAME` to interact with a running session (detach with `Ctrl-\`). `namvan stop NAME` stops just that session. See `namvan --help` for all commands.
 
 Sessions keep running when the client detaches, exits, or is killed. A daemon restart ends those processes and restores only non-private sessions as exited records.
 
