@@ -1,12 +1,19 @@
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7 apply: see NOTICE.md.
+
 //! Shell completion scripts for bash and zsh.
 
 pub fn bash() -> &'static str {
     r#"# bash completion for namvan
+# Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+# SPDX-License-Identifier: GPL-3.0-only
+# Additional terms under GPL section 7: see NOTICE.md (namvan about).
 _namvan() {
   local cur prev
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="daemon start list ls read send attach screen rename stop close prune wait whoami status msg hook agents guide font ping info resume doctor completions version help"
+  local cmds="daemon start list ls read send attach screen rename stop close prune wait whoami status msg hook agents guide font ping info resume doctor completions version about help"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds} --help --version --home" -- "${cur}") )
     return
@@ -29,6 +36,9 @@ complete -F _namvan namvan
 
 pub fn zsh() -> &'static str {
     r#"#compdef namvan
+# Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+# SPDX-License-Identifier: GPL-3.0-only
+# Additional terms under GPL section 7: see NOTICE.md (namvan about).
 _namvan() {
   local -a commands
   commands=(
@@ -51,6 +61,7 @@ _namvan() {
     'guide:print or install the collaboration guide'
     'resume:resume a saved agent conversation'
     'doctor:check the local install'
+    'about:show version, copyright and license terms'
     'completions:print a shell completion script'
     'font:OpenMono Nerd notes'
     'ping:check the daemon'

@@ -1,3 +1,7 @@
+# Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+# SPDX-License-Identifier: GPL-3.0-only
+# Additional terms under GPL section 7 apply: see NOTICE.md.
+
 name: CI
 
 on:
@@ -73,7 +77,9 @@ jobs:
           target/release/namvan --version
           package="namvan-$(rustc -vV | awk '/^host:/ {print $2}')"
           mkdir "$package"
-          cp target/release/namvan LICENSE THIRD_PARTY.md README.md ARCHITECTURE.md CHANGELOG.md install.sh uninstall.sh "$package/"
+          cp target/release/namvan LICENSE NOTICE.md TRADEMARKS.md THIRD_PARTY.md \
+            README.md ARCHITECTURE.md CHANGELOG.md install.sh uninstall.sh "$package/"
+          git archive --format=tar.gz --prefix=namvan-source/ --output="$package/source.tar.gz" HEAD
           tar -czf "$package.tar.gz" "$package"
       - name: Test installation and removal from the archive
         if: inputs.build_release

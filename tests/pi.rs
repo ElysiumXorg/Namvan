@@ -1,3 +1,7 @@
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7 apply: see NOTICE.md.
+
 //! Pi detection, status extension setup, and resume.
 
 use std::fs;
@@ -241,6 +245,8 @@ fn setup_installs_pi_and_skips_missing_agents() {
         .join("namvan.js");
     let text = fs::read_to_string(&extension).unwrap();
     assert!(text.contains("namvan-status-extension"), "{text}");
+    assert!(text.contains("GPL-3.0-only"));
+    assert!(text.contains("NOTICE.md"));
     assert!(text.contains("hook"), "{text}");
     assert!(foreign.exists());
 

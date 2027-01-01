@@ -4,7 +4,7 @@
 
 Linux and macOS. One binary. The only external Rust crate is `libc`.
 
-Namvan is based on Tilik 0.2.0. The original [MIT license](LICENSE) applies. See also the [third-party notices](THIRD_PARTY.md).
+Namvan is free software under [GNU GPL version 3 only](LICENSE), with [additional terms](NOTICE.md) for attribution, origin, publicity and trademarks. See [License and trademarks](#license-and-trademarks).
 
 ## Quick start
 
@@ -24,11 +24,11 @@ From source, build with `cargo build --locked --release` first. If you already h
 ./install.sh
 ```
 
-The installer copies the packaged binary or `target/release/namvan` to `~/.local/bin/namvan` and installs bash and zsh completions. It does not compile anything or start the daemon. Add `~/.local/bin` to `PATH` if needed, then run `namvan doctor` and open the UI with `namvan`.
+The installer copies the packaged binary or `target/release/namvan` to `~/.local/bin/namvan`, installs bash and zsh completions and puts the license and notices in `~/.local/share/doc/namvan`. It does not compile anything or start the daemon. Add `~/.local/bin` to `PATH` if needed, then run `namvan doctor` and open the UI with `namvan`.
 
 You can reinstall the same version while the daemon is running. The installer replaces the binary without restarting the daemon. To install elsewhere, use the same `PREFIX` for installation and removal, for example `PREFIX="$HOME/tools" ./install.sh` and `PREFIX="$HOME/tools" ./uninstall.sh`. This moves the install paths for both the binary and shell completions, not the runtime directory.
 
-`./uninstall.sh` removes the binary and completions but keeps saved sessions and settings. To remove optional integrations too, run `namvan agents uninstall` and `namvan guide uninstall` before removing the binary.
+`./uninstall.sh` removes the binary, completions and installed license documents but keeps saved sessions and settings. To remove optional integrations too, run `namvan agents uninstall` and `namvan guide uninstall` before removing the binary.
 
 To discard saved state, finish your sessions, run `namvan daemon stop`, then `./uninstall.sh --purge`. Purge refuses to run while the daemon socket exists. It removes known Namvan files, leaves unrelated files in place and removes the default directory only if empty. If you use a custom runtime directory, set `NAMVAN_HOME` for both commands. Purge leaves a custom directory untouched if it has no `namvan.log`.
 
@@ -65,7 +65,7 @@ Keyboard:
 | `Ctrl-B` then `<` / `>` | Narrow or widen the sidebar |
 | `Ctrl-B` then `t` | Switch between the night and day themes |
 | `Ctrl-B` then `:` | Command palette |
-| `Ctrl-B` then `?` | Help overlay |
+| `Ctrl-B` then `?` | Help overlay. Scroll with `j` / `k` to About Namvan for license information |
 | `Ctrl-B` then `d` or `q` | Detach. Sessions keep running |
 
 If a split has no spare session, namvan starts a new shell in the new pane.
@@ -170,6 +170,8 @@ namvan guide uninstall
 
 ## CLI
 
+`namvan --version` and `namvan about` show the version, copyright, license and links to the terms. Use `namvan -V` for just the version line. These commands do not start the daemon.
+
 Start a process that reads one line, rename the session, then send it a message. `wait` prints the exit code. The output is still available until you close the session.
 
 ```sh
@@ -257,3 +259,13 @@ CI scans the fetched history before tests and packaging, checks pull request tit
 ## Protocol
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the socket protocol, screen snapshots, and saved state.
+
+## License and trademarks
+
+Copyright © 2026-2027 Debi Kurnia (Namvan contributions).
+
+You may modify and redistribute Namvan under [GNU GPL version 3 only](LICENSE) (`GPL-3.0-only`), with the additional terms in [NOTICE.md](NOTICE.md). Namvan comes without warranty, to the extent permitted by law. Each CI package includes the corresponding source in `source.tar.gz`.
+
+If you distribute a modified version, mark it as modified, give credit as described in the notice and use distinct branding. The [Namvan name and logo](TRADEMARKS.md) are covered separately. The GPL permits commercial use and redistribution.
+
+Namvan is based on Tilik 0.2.0. Its original MIT notice and the Rust and `libc` notices are preserved in [THIRD_PARTY.md](THIRD_PARTY.md).

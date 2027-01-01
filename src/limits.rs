@@ -1,3 +1,7 @@
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7 apply: see NOTICE.md.
+
 //! Hard caps that keep daemon memory bounded.
 
 /// Default raw-byte scrollback retained for `read` and CLI attach replay.

@@ -1,3 +1,7 @@
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7 apply: see NOTICE.md.
+
 //! Stage-2 tests for the full-screen UI and screen restoration after reattach.
 
 use std::fs;
@@ -240,6 +244,23 @@ fn ui_without_panes_restores_terminal_when_daemon_stops() {
     ui.drain_for(Duration::from_millis(500));
     assert!(!ui.wait_exit(Duration::from_secs(2)).success());
     assert!(ui.buf.windows(8).any(|w| w == b"\x1b[?1049l"));
+}
+
+#[test]
+fn ui_help_shows_legal_notices() {
+    let h = Harness::new();
+    let mut ui = UiPty::spawn(&h.home, 24, 80);
+    ui.wait_for("No sessions yet.", Duration::from_secs(4));
+    ui.write_all(b"\x02?");
+    ui.wait_for("j/k scroll", Duration::from_secs(2));
+    ui.write_all(&[b'j'; 16]);
+    ui.wait_for("namvan about", Duration::from_secs(2));
+    let text = plain(&ui.buf);
+    assert!(text.contains("Copyright © 2026-2027 Debi Kurnia"));
+    assert!(text.contains("GPL-3.0-only"));
+    assert!(text.contains("NO WARRANTY"));
+    ui.write_all(b"q\x02d");
+    assert!(ui.wait_exit(Duration::from_secs(3)).success());
 }
 
 #[test]

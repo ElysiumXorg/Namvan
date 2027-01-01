@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+# SPDX-License-Identifier: GPL-3.0-only
+# Additional terms under GPL section 7 apply: see NOTICE.md.
+
 # Exercise the release archive, not the build tree. Run from the repository root.
 set -Eeuo pipefail
 
@@ -18,24 +22,43 @@ trap 'echo "Package check failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 tar -xzf "$archive" -C "$work"
 cd "$package"
-for file in LICENSE THIRD_PARTY.md README.md ARCHITECTURE.md CHANGELOG.md; do
+echo 'Check license notices and corresponding source'
+legal=(LICENSE NOTICE.md TRADEMARKS.md THIRD_PARTY.md)
+tar -xzf source.tar.gz -C "$work"
+for file in "${legal[@]}" README.md ARCHITECTURE.md CHANGELOG.md install.sh uninstall.sh; do
   test -s "$file"
+  cmp "$file" "$work/namvan-source/$file"
 done
+for file in Cargo.toml Cargo.lock src/main.rs; do
+  cmp "$OLDPWD/$file" "$work/namvan-source/$file"
+done
+grep -q 'GNU GENERAL PUBLIC LICENSE' LICENSE
+grep -q 'Based on Namvan by Debi Kurnia' NOTICE.md
+grep -q 'Copyright (c) 2026 tilik contributors' THIRD_PARTY.md
+
 install_paths() {
   bin="$1/bin/namvan"
+  docs="$1/share/doc/namvan"
   completions="$1/share/namvan/completions"
   bash_file="$1/share/bash-completion/completions/namvan"
   zsh_file="$1/share/zsh/site-functions/_namvan"
 }
 check_install() {
   cmp namvan "$bin"
-  [[ $("$bin" --version) == "namvan $version" ]]
+  [[ $("$bin" -V) == "namvan $version" ]]
+  [[ $("$bin" --version) == *GPL-3.0-only* ]]
+  for file in "${legal[@]}"; do
+    cmp "$file" "$docs/$file"
+  done
   cmp "$completions/namvan.bash" "$bash_file"
   cmp "$completions/_namvan" "$zsh_file"
   "$bin" completions bash | cmp - "$bash_file"
   "$bin" completions zsh | cmp - "$zsh_file"
 }
 check_removed() {
+  for file in "${legal[@]}"; do
+    [[ ! -e $docs/$file ]]
+  done
   for path in "$bin" "$completions/namvan.bash" "$completions/_namvan" "$bash_file" "$zsh_file"; do
     [[ ! -e $path ]]
   done
@@ -83,11 +106,13 @@ check_install
 echo 'Check ordinary uninstall and recovery after reinstall'
 printf 'theme=day\n' > "$NAMVAN_HOME/config"
 printf 'keep\n' > "$completions/unrelated"
+printf 'keep\n' > "$docs/unrelated"
 for file in state.json recovery.json config; do
   cp "$NAMVAN_HOME/$file" "$work/$file"
 done
 ./uninstall.sh
 check_removed
+grep -qx keep "$docs/unrelated"
 grep -qx keep "$completions/unrelated"
 for file in state.json recovery.json config; do
   cmp "$work/$file" "$NAMVAN_HOME/$file"
@@ -103,6 +128,7 @@ printf 'keep\n' > "$NAMVAN_HOME/unrelated"
 ./uninstall.sh --purge
 check_removed
 [[ $(ls -A "$NAMVAN_HOME") == unrelated ]]
+grep -qx keep "$docs/unrelated"
 grep -qx keep "$completions/unrelated"
 grep -qx keep "$NAMVAN_HOME/unrelated"
 printf 'keep\n' > "$NAMVAN_HOME/state.json"

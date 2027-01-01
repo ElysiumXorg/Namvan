@@ -1,4 +1,8 @@
 #!/bin/sh
+# Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+# SPDX-License-Identifier: GPL-3.0-only
+# Additional terms under GPL section 7 apply: see NOTICE.md.
+
 # Commit only what was staged and push only after checking the resulting history.
 set -eu
 cd "$(dirname "$0")/.."

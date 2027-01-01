@@ -1,10 +1,15 @@
 #!/bin/sh
+# Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+# SPDX-License-Identifier: GPL-3.0-only
+# Additional terms under GPL section 7 apply: see NOTICE.md.
+
 # Install namvan for the current user. Does not start the daemon.
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 PREFIX=${PREFIX:-"$HOME/.local"}
 BINDIR="$PREFIX/bin"
+DOCDIR="$PREFIX/share/doc/namvan"
 COMPDIR="$PREFIX/share/namvan/completions"
 BASHDIR="$PREFIX/share/bash-completion/completions"
 ZSHDIR="$PREFIX/share/zsh/site-functions"
@@ -33,7 +38,8 @@ chmod 755 "$stage/namvan"
 "$stage/namvan" completions bash > "$stage/namvan.bash"
 "$stage/namvan" completions zsh > "$stage/_namvan"
 
-mkdir -p "$COMPDIR" "$BASHDIR" "$ZSHDIR"
+mkdir -p "$DOCDIR" "$COMPDIR" "$BASHDIR" "$ZSHDIR"
+cp "$ROOT/LICENSE" "$ROOT/NOTICE.md" "$ROOT/TRADEMARKS.md" "$ROOT/THIRD_PARTY.md" "$DOCDIR/"
 mv -f "$stage/namvan.bash" "$stage/_namvan" "$COMPDIR/"
 cp "$COMPDIR/namvan.bash" "$BASHDIR/namvan"
 cp "$COMPDIR/_namvan" "$ZSHDIR/_namvan"
@@ -41,6 +47,7 @@ mv -f "$stage/namvan" "$BINDIR/"
 
 echo "installed $BINDIR/namvan"
 echo "completions: $COMPDIR"
+echo "license and notices: $DOCDIR"
 case ":$PATH:" in
   *":$BINDIR:"*) ;;
   *) echo "add $BINDIR to PATH" ;;

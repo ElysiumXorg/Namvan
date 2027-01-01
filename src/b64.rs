@@ -1,3 +1,7 @@
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7 apply: see NOTICE.md.
+
 //! Standard Base64 (RFC 4648) without extra crates.
 
 const ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

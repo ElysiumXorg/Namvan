@@ -1,3 +1,7 @@
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7 apply: see NOTICE.md.
+
 //! Pi status from official extension events.
 //!
 //! The extension reports the documented event name. `agent_settled` is the
@@ -40,6 +44,9 @@ pub fn extension_source(namvan_bin: &str) -> String {
     let bin = js_string(namvan_bin);
     format!(
         r#"// {marker}
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7: see NOTICE.md (namvan about).
 // Reports pi status to namvan. Does nothing unless this process is inside a namvan session.
 const NAMVAN = {bin};
 

@@ -1,3 +1,7 @@
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7 apply: see NOTICE.md.
+
 //! Full-screen client: tabs, split panes, sidebar, and overlays.
 
 use crate::client::{self, Conn};
@@ -3031,7 +3035,7 @@ struct DialogLine {
 }
 
 fn help_lines() -> Vec<(&'static str, bool)> {
-    vec![
+    let mut lines = vec![
         ("Sessions", true),
         ("Ctrl-B n        new session", false),
         ("Ctrl-B p        new private session", false),
@@ -3055,7 +3059,11 @@ fn help_lines() -> Vec<(&'static str, bool)> {
         ("App", true),
         ("Ctrl-B :        command palette", false),
         ("Ctrl-B d        detach", false),
-    ]
+        (concat!("About Namvan ", env!("CARGO_PKG_VERSION")), true),
+    ];
+    lines.extend(crate::LEGAL_NOTICES.lines().map(|line| (line, false)));
+    lines.push(("License and notices: namvan about", false));
+    lines
 }
 
 fn shortcut_label(key: u8) -> &'static str {

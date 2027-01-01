@@ -1,3 +1,7 @@
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7 apply: see NOTICE.md.
+
 //! v0.1 checks for persistence, resume safety, and release commands.
 
 use std::fs;
@@ -98,12 +102,25 @@ fn wait_screen(h: &Harness, name: &str, needle: &str) {
 
 #[test]
 fn version_doctor_and_completions() {
-    let out = Command::new(bin()).arg("--version").output().unwrap();
-    assert!(out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        concat!("namvan ", env!("CARGO_PKG_VERSION"))
-    );
+    let h = Harness::without_daemon();
+    let version = concat!("namvan ", env!("CARGO_PKG_VERSION"));
+    assert_eq!(h.run_ok(&["-V"]).trim(), version);
+    let about = h.run_ok(&["--version"]);
+    assert_eq!(about.lines().next(), Some(version));
+    assert_eq!(h.run_ok(&["version"]), about);
+    assert_eq!(h.run_ok(&["about"]), about);
+    for notice in [
+        "Copyright © 2026-2027 Debi Kurnia",
+        "Tilik 0.2.0",
+        "GPL-3.0-only",
+        "NO WARRANTY",
+        "/LICENSE",
+        "/NOTICE.md",
+        "/TRADEMARKS.md",
+    ] {
+        assert!(about.contains(notice), "missing {notice} in {about}");
+    }
+    assert!(!h.home.join("namvan.sock").exists());
 
     let bash = Command::new(bin())
         .args(["completions", "bash"])
@@ -111,7 +128,7 @@ fn version_doctor_and_completions() {
         .unwrap();
     assert!(String::from_utf8_lossy(&bash.stdout).contains("complete -F _namvan"));
 
-    let h = Harness::new();
+    h.run_ok(&["daemon", "start"]);
     let doctor = h.cmd().arg("doctor").output().unwrap();
     let text = String::from_utf8_lossy(&doctor.stdout);
     assert!(

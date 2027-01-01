@@ -1,3 +1,7 @@
+// Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional terms under GPL section 7 apply: see NOTICE.md.
+
 mod agents;
 mod b64;
 mod client;
@@ -25,6 +29,17 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
+// Shared with the About section of the terminal help screen.
+const LEGAL_NOTICES: &str = concat!(
+    "Copyright © 2026-2027 Debi Kurnia\n",
+    "Based on Tilik 0.2.0 (MIT).\n",
+    "License: ",
+    env!("CARGO_PKG_LICENSE"),
+    " with section 7 terms.\n",
+    "Free to modify and redistribute under those terms.\n",
+    "NO WARRANTY, to the extent permitted by law."
+);
+
 fn main() {
     sys::ignore_sigpipe();
     let mut args: Vec<String> = env::args().skip(1).collect();
@@ -43,11 +58,18 @@ fn main() {
         print_help();
         return;
     }
-    if args.first().map(|s| s.as_str()) == Some("-V")
-        || args.first().map(|s| s.as_str()) == Some("--version")
-        || args.first().map(|s| s.as_str()) == Some("version")
-    {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-V" | "--version" | "version" | "about")
+    ) {
         println!("namvan {}", env!("CARGO_PKG_VERSION"));
+        if args[0] != "-V" {
+            let repo = env!("CARGO_PKG_REPOSITORY");
+            println!("{LEGAL_NOTICES}");
+            println!("License: {repo}/blob/main/LICENSE");
+            println!("Additional terms: {repo}/blob/main/NOTICE.md");
+            println!("Name and logo: {repo}/blob/main/TRADEMARKS.md");
+        }
         return;
     }
     if args.first().map(|s| s.as_str()) == Some("font") {
@@ -114,7 +136,8 @@ namvan — local PTY sessions that can message each other
 Usage:
   namvan [--home DIR]              Open the full-screen UI
   namvan [--home DIR] <command> [args]
-  namvan --version                 Print the version
+  namvan -V                        Print just the version
+  namvan --version | namvan about  Show version, copyright and license terms
 
 Daemon:
   daemon start [--foreground]   Start the background daemon

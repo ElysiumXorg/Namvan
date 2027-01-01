@@ -1,10 +1,14 @@
+# Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+# SPDX-License-Identifier: GPL-3.0-only
+# Additional terms under GPL section 7 apply: see NOTICE.md.
+
 [package]
 name = "namvan"
 version = "0.2.1"
 edition = "2021"
 rust-version = "1.74"
 description = "Lightweight daemon and CLI for local PTY sessions that can message each other"
-license = "MIT"
+license = "GPL-3.0-only"
 repository = "https://github.com/ElysiumXorg/Namvan"
 publish = false
 

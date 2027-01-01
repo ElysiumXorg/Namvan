@@ -2,6 +2,8 @@
 
 ## 0.2.1 (unreleased)
 
+- Distribute Namvan under [GPL-3.0-only](LICENSE) with [section 7 terms](NOTICE.md) and a separate [trademark policy](TRADEMARKS.md). Preserve Tilik's [MIT notice](THIRD_PARTY.md#tilik-020) and include matching source in CI packages. Earlier copies through `d98fee3` retain their MIT permissions.
+- Show the legal notices in `namvan --version`, `namvan about` and the UI help screen. `namvan -V` keeps the single-line version output.
 - Replace the binary by rename on reinstall so a running daemon can keep using its original executable. Install and remove both shell completions under the selected `PREFIX`.
 - Start a private session with `namvan start --private` or `Ctrl-B p`. Command arguments are no longer saved and screen snapshots now require `save_screen=yes`.
 - `list` and `info` show program names without arguments, working directories or conversation IDs, including in JSON output.
