@@ -3,34 +3,28 @@
 const ENC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    let mut i = 0;
+    let mut out = vec![b'='; data.len().div_ceil(3) * 4];
+    let dst = out.as_mut_slice();
+    let (mut i, mut j) = (0, 0);
     while i + 3 <= data.len() {
-        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | (data[i + 2] as u32);
-        out.push(ENC[((n >> 18) & 63) as usize] as char);
-        out.push(ENC[((n >> 12) & 63) as usize] as char);
-        out.push(ENC[((n >> 6) & 63) as usize] as char);
-        out.push(ENC[(n & 63) as usize] as char);
+        let n = ((data[i] as usize) << 16) | ((data[i + 1] as usize) << 8) | data[i + 2] as usize;
+        dst[j] = ENC[n >> 18];
+        dst[j + 1] = ENC[(n >> 12) & 63];
+        dst[j + 2] = ENC[(n >> 6) & 63];
+        dst[j + 3] = ENC[n & 63];
         i += 3;
+        j += 4;
     }
-    match data.len() - i {
-        1 => {
-            let n = (data[i] as u32) << 16;
-            out.push(ENC[((n >> 18) & 63) as usize] as char);
-            out.push(ENC[((n >> 12) & 63) as usize] as char);
-            out.push('=');
-            out.push('=');
+    if i < data.len() {
+        let a = data[i] as usize;
+        let b = data.get(i + 1).copied().unwrap_or(0) as usize;
+        dst[j] = ENC[a >> 2];
+        dst[j + 1] = ENC[((a & 3) << 4) | (b >> 4)];
+        if i + 1 < data.len() {
+            dst[j + 2] = ENC[(b & 15) << 2];
         }
-        2 => {
-            let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8);
-            out.push(ENC[((n >> 18) & 63) as usize] as char);
-            out.push(ENC[((n >> 12) & 63) as usize] as char);
-            out.push(ENC[((n >> 6) & 63) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
     }
-    out
+    String::from_utf8(out).expect("base64 is ASCII")
 }
 
 fn dec_val(c: u8) -> Option<u8> {
@@ -84,6 +78,14 @@ pub fn decode(s: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encodes_full_groups_and_padding() {
+        assert_eq!(encode(b"f"), "Zg==");
+        assert_eq!(encode(b"fo"), "Zm8=");
+        assert_eq!(encode(b"foo"), "Zm9v");
+        assert_eq!(encode(b"foo\xfb\xff"), "Zm9v+/8=");
+    }
 
     #[test]
     fn round_trip() {

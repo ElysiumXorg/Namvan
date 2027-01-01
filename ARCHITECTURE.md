@@ -193,6 +193,8 @@ Attach and follow clients also receive `session_exited` for the session they are
 
 Scrolling moves the affected grid rows in one copy. History accounts for the cell bytes of each line as it enters or leaves the queue, including lines saved at earlier widths.
 
+A `read` response encodes the raw tail as base64. The JSON writer copies unescaped spans together. An empty client queue takes ownership of the encoded frame. If a write is partial, later frames follow the unsent bytes in order. Draining the queue releases its allocation even if the connection stays open. The system allocator may keep those pages for reuse.
+
 The daemon always drains PTY output into the raw ring and the terminal model, even if no client is reading. Each poll cycle reads at most 32 KiB from one PTY so a flood cannot starve other clients. A stalled client fills its outbound queue and is disconnected. The session continues.
 
 ## Extending

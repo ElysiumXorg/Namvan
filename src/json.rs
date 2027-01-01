@@ -330,19 +330,32 @@ fn write_value(v: &Value, out: &mut String) {
 
 fn write_string(s: &str, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    // Only ASCII bytes need escaping, so each match is a UTF-8 boundary.
+    // Copy runs such as a whole base64 read response in one go.
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b' ' && b != b'"' && b != b'\\' {
+            i += 1;
+            continue;
         }
+        out.push_str(&s[start..i]);
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b => {
+                let _ = write!(out, "\\u{b:04x}");
+            }
+        }
+        i += 1;
+        start = i;
     }
+    out.push_str(&s[start..]);
     out.push('"');
 }
 
@@ -361,6 +374,15 @@ pub fn b(v: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_controls_between_utf8_runs_and_leaves_base64_intact() {
+        let text = "é\"🙂\\\n\r\t\0\u{1f}終";
+        let encoded = s(text).stringify();
+        assert_eq!(encoded, r#""é\"🙂\\\n\r\t\u0000\u001f終""#);
+        assert_eq!(parse(&encoded).unwrap(), s(text));
+        assert_eq!(s("+/8=").stringify(), r#""+/8=""#);
+    }
 
     #[test]
     fn parse_round_trip() {

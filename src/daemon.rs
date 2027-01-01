@@ -1022,7 +1022,7 @@ impl Daemon {
             Some(s) => {
                 let bytes = s.scrollback.tail(max);
                 let mut resp = proto::ok(id);
-                resp.set("data_b64", json::s(&b64::encode(bytes)));
+                resp.set("data_b64", Value::String(b64::encode(bytes)));
                 resp.set("bytes", json::n(bytes.len() as i64));
                 resp.set("scrollback_bytes", json::n(s.scrollback.len() as i64));
                 resp.set("scrollback_cap", json::n(s.scrollback.cap() as i64));
@@ -2526,7 +2526,13 @@ impl Daemon {
             client.outbuf.drain(..client.out_off);
             client.out_off = 0;
         }
-        client.outbuf.extend_from_slice(&bytes);
+        // A new frame already owns its storage. Only copy when appending
+        // behind bytes the socket hasn't accepted yet.
+        if client.outbuf.is_empty() {
+            client.outbuf = bytes;
+        } else {
+            client.outbuf.extend_from_slice(&bytes);
+        }
         self.flush_client(fd);
     }
 
@@ -2536,7 +2542,7 @@ impl Daemon {
                 return;
             };
             if client.out_off >= client.outbuf.len() {
-                client.outbuf.clear();
+                client.outbuf = Vec::new();
                 client.out_off = 0;
                 return;
             }
@@ -3073,6 +3079,51 @@ impl Drop for Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_read_drains_in_order_without_pinning_the_reply_buffer() {
+        let home = std::env::temp_dir().join(format!("namvan-read-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let mut daemon = Daemon::bind(&home).unwrap();
+        daemon.restore_state(&json::parse(r#"{"sessions":[{"name":"job"}]}"#).unwrap());
+        let session = daemon.sessions.get_mut("job").unwrap();
+        let len = session.scrollback.cap().min(SCROLLBACK_BYTES);
+        let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        session.scrollback.push(&data);
+
+        let mut peer = UnixStream::connect(&daemon.sock).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        daemon.accept_clients();
+        let fd = *daemon.clients.keys().next().unwrap();
+        let handshake = proto::read_handshake_line(&mut peer).unwrap();
+        assert_eq!(handshake, proto::HANDSHAKE);
+        let req = json::parse(r#"{"name":"job"}"#).unwrap();
+        daemon.op_read(fd, 1, &req);
+        // Queue a second frame before the peer starts draining the first.
+        daemon.reply(fd, proto::ok(2));
+        let mut input = Vec::new();
+        let mut chunk = [0; IO_CHUNK];
+        for id in [1, 2] {
+            let frame = loop {
+                if let Some(frame) = proto::pop_frame(&mut input).unwrap() {
+                    break frame;
+                }
+                daemon.flush_client(fd);
+                let n = peer.read(&mut chunk).unwrap();
+                assert_ne!(n, 0);
+                input.extend_from_slice(&chunk[..n]);
+            };
+            let resp = frame.parse_json().unwrap();
+            assert_eq!(resp.get("id"), Some(&json::n(id)));
+            if id == 1 {
+                assert_eq!(crate::client::decode_data(&resp).unwrap(), data);
+            }
+        }
+        let capacity = daemon.clients[&fd].outbuf.capacity();
+        daemon.cleanup();
+        fs::remove_dir(home).unwrap();
+        assert_eq!(capacity, 0);
+    }
 
     #[test]
     fn disconnect_forgets_waits_before_the_client_fd_can_be_reused() {
