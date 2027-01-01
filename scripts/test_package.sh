@@ -57,9 +57,11 @@ bash -ec '
 zsh -ec '
   fpath=("$1" $fpath)
   autoload -Uz compinit
-  compinit -D
+  # Exclude insecure fpath entries instead of prompting on a runner without a TTY.
+  compinit -D -i
   [[ ${_comps[namvan]} == _namvan ]]
   autoload +X _namvan
+  [[ ${functions_source[_namvan]} -ef "$1/_namvan" ]]
 ' zsh "${zsh_file%/*}"
 
 echo 'Check reinstall with a live session and refusal to purge a running daemon'
