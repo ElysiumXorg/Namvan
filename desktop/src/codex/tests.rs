@@ -13,7 +13,8 @@ fn sent(session: &mut Session<Vec<u8>>) -> Vec<Value> {
 
 fn initializing() -> Session<Vec<u8>> {
     let mut s = Session::new(Vec::new(), "/project".into());
-    s.prompt("first\nmessage".into(), vec![], None).unwrap();
+    s.prompt("first\nmessage".into(), vec![], None, None)
+        .unwrap();
     assert_eq!(sent(&mut s)[0]["method"], "initialize");
     s.receive(&json!({"id":1,"result":{}})).unwrap();
     let requests = sent(&mut s);
@@ -63,6 +64,7 @@ fn model_lookup_pages_without_starting_a_thread_and_images_reach_the_selected_mo
         "describe".into(),
         vec!["data:image/png;base64,YQ==".into()],
         Some("b".into()),
+        None,
     )
     .unwrap();
     let thread = &sent(&mut s)[0];
@@ -79,9 +81,76 @@ fn model_lookup_pages_without_starting_a_thread_and_images_reach_the_selected_mo
     );
     s.receive(&json!({"id":5,"error":{"message":"bad model"}}))
         .unwrap();
-    s.prompt("try again".into(), vec![], Some("a".into()))
+    s.prompt("try again".into(), vec![], Some("a".into()), None)
         .unwrap();
     assert_eq!(sent(&mut s)[0]["params"]["model"], "a");
+}
+
+#[test]
+fn discover_only_enabled_skills_and_use_an_agent_supplied_path() {
+    let mut s = Session::new(Vec::new(), "/project".into());
+    s.discover("skills/list").unwrap();
+    s.receive(&json!({"id":1,"result":{}})).unwrap();
+    assert_eq!(sent(&mut s)[2]["params"]["cwds"], json!(["/project"]));
+    let listing = s.receive(&json!({"id":2,"result":{"data":[
+        {"cwd":"/other","skills":[{"name":"review","path":"other","enabled":true}]},
+        {"cwd":"/project","skills":[{"name":"review","path":"local","enabled":true,"description":"Check"},
+        {"name":"off","path":"off","enabled":false}]}
+    ]}})).unwrap().unwrap();
+    assert_eq!(
+        listing["items"],
+        json!([{"name":"review","description":"Check"}])
+    );
+    assert!(s
+        .prompt("bad".into(), vec![], None, Some("off".into()))
+        .is_err());
+    assert!(sent(&mut s).is_empty());
+    s.prompt("check".into(), vec![], None, Some("review".into()))
+        .unwrap();
+    assert_eq!(sent(&mut s)[0]["method"], "thread/start");
+    let mut thread = thread_started();
+    thread["id"] = json!(3);
+    s.receive(&thread).unwrap();
+    assert_eq!(
+        sent(&mut s)[0]["params"]["input"][1],
+        json!({"type":"skill","name":"review","path":"local"})
+    );
+}
+
+#[test]
+fn mcp_discovery_pages_without_running_tools_or_forwarding_credentials() {
+    let mut s = Session::new(Vec::new(), "/project".into());
+    s.discover("mcpServerStatus/list").unwrap();
+    s.receive(&json!({"id":1,"result":{}})).unwrap();
+    assert_eq!(sent(&mut s)[2]["params"]["detail"], "toolsAndAuthOnly");
+    s.receive(&json!({"id":2,"result":{"data":[{"name":"demo","tools":{"search":{"inputSchema":"hidden"}},"httpUrl":"private"}],"nextCursor":"next"}})).unwrap();
+    let page = sent(&mut s);
+    assert_eq!(page[0]["method"], "mcpServerStatus/list");
+    assert_eq!(page[0]["params"]["cursor"], "next");
+    let listing = s.receive(&json!({"id":3,"result":{"data":[{"name":"offline","tools":{},"toolsError":"private"}]}})).unwrap().unwrap();
+    assert_eq!(
+        listing["items"],
+        json!([{"server":"demo","name":"search"},{"server":"offline","name":"","description":"Discovery failed"}])
+    );
+    assert!(s.thread.is_none() && sent(&mut s).is_empty());
+}
+
+#[test]
+fn catalog_error_excludes_endpoint_and_unknown_status_does_not_signal_success() {
+    let mut s = Session::new(Vec::new(), "/project".into());
+    s.discover("mcpServerStatus/list").unwrap();
+    s.receive(&json!({"id":1,"result":{}})).unwrap();
+    let error = s
+        .receive(&json!({"id":2,"error":{"code":-1,"message":"private endpoint"}}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(error["command"], "catalog");
+    assert!(!error.to_string().contains("private"));
+    let result = active()
+        .receive(&json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"a"}}}))
+        .unwrap()
+        .unwrap();
+    assert!(result["error"].is_string());
 }
 
 #[test]
@@ -172,10 +241,10 @@ fn only_our_turn_completes_and_the_next_prompt_reuses_its_thread() {
     );
     let mut done = json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"stale","status":"failed","error":{"message":"failed turn"}}}});
     assert!(s.receive(&done).unwrap().is_none());
-    assert!(s.prompt("duplicate".into(), vec![], None).is_err());
+    assert!(s.prompt("duplicate".into(), vec![], None, None).is_err());
     done["params"]["turn"]["id"] = json!("a");
     assert_eq!(s.receive(&done).unwrap().unwrap()["error"], "failed turn");
-    s.prompt("again".into(), vec![], None).unwrap();
+    s.prompt("again".into(), vec![], None, None).unwrap();
     let requests = sent(&mut s);
     assert_eq!(requests[0]["params"]["threadId"], "t");
     assert_eq!(requests[0]["method"], "turn/start");
@@ -185,7 +254,7 @@ fn only_our_turn_completes_and_the_next_prompt_reuses_its_thread() {
             .unwrap()["type"],
         "rejected"
     );
-    s.prompt("retry".into(), vec![], None).unwrap();
+    s.prompt("retry".into(), vec![], None, None).unwrap();
 }
 
 #[test]
@@ -197,7 +266,7 @@ fn stop_before_and_during_start_and_late_acknowledgements() {
         true
     );
     assert!(sent(&mut s).is_empty());
-    s.prompt("go".into(), vec![], None).unwrap();
+    s.prompt("go".into(), vec![], None, None).unwrap();
     s.stop().unwrap();
     s.receive(&json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"a"}}}))
         .unwrap();
@@ -215,7 +284,7 @@ fn stop_before_and_during_start_and_late_acknowledgements() {
         .unwrap()
         .is_none());
     assert!(s.receive(&json!({"id":4,"result":{}})).unwrap().is_none());
-    s.prompt("next".into(), vec![], None).unwrap();
+    s.prompt("next".into(), vec![], None, None).unwrap();
 }
 
 #[test]

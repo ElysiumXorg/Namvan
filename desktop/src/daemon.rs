@@ -130,21 +130,40 @@ pub async fn new_session(
     private: bool,
 ) -> Result<Value, String> {
     let executable = match program.as_str() {
-        "pi" | "codex" => program,
+        "pi" | "codex" | "claude" | "kiro-cli" | "agy" => program,
         "shell" => std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
         _ => return Err("Unknown program".into()),
     };
+    let task = projects.task(project_id, task_id)?;
+    start(task.directory()?, &name, private, &[&executable])
+}
+
+#[tauri::command]
+pub async fn run_automation(
+    projects: tauri::State<'_, Projects>,
+    project_id: usize,
+    task_id: usize,
+    script: String,
+) -> Result<Value, String> {
+    if script.trim().is_empty() || script.contains('\0') {
+        return Err("Enter a shell command.".into());
+    }
+    let task = projects.task(project_id, task_id)?;
+    start(task.directory()?, "", true, &["/bin/sh", "-c", &script])
+}
+
+fn start(folder: &str, name: &str, private: bool, args: &[&str]) -> Result<Value, String> {
     let mut req = proto::req(0, "start");
     if let Some(parent) = namvan::current_session() {
         req.set("parent", parent);
     }
-    req.set("cmd", json::Value::Array(vec![json::s(&executable)]));
-    req.set("name", json::s(&name));
-    req.set("private", json::b(private));
     req.set(
-        "cwd",
-        json::s(projects.task(project_id, task_id)?.directory()?),
+        "cmd",
+        json::Value::Array(args.iter().map(|s| json::s(s)).collect()),
     );
+    req.set("name", json::s(name));
+    req.set("private", json::b(private));
+    req.set("cwd", json::s(folder));
     let mut conn = connect().map_err(|e| e.to_string())?;
     let reply = request(&mut conn, req).map_err(|e| e.to_string())?;
     let session = reply.get("session").ok_or("No session returned")?;
@@ -157,6 +176,35 @@ pub async fn new_session(
         .and_then(json::Value::as_i64)
         .ok_or("Missing process ID")?;
     Ok(json!({"name":name,"pid":pid}))
+}
+
+// Inspect the final screen only on request. Do not retain output in the monitor.
+#[tauri::command]
+pub async fn final_screen(name: String, pid: i64) -> Result<String, String> {
+    let mut conn = connect().map_err(|e| e.to_string())?;
+    let mut get = |op: &str| {
+        let mut req = proto::req(0, op);
+        req.set("name", json::s(&name));
+        request(&mut conn, req).map_err(|e| e.to_string())
+    };
+    let verify = |reply: json::Value| {
+        let session = reply.get("session").ok_or("Missing session")?;
+        if session.get("pid").and_then(json::Value::as_i64) == Some(pid)
+            && session.get("state").and_then(json::Value::as_str) == Some("exited")
+        {
+            Ok(())
+        } else {
+            Err("Session changed. Select it again.")
+        }
+    };
+    verify(get("info")?)?;
+    let reply = get("screen")?;
+    verify(get("info")?)?;
+    Ok(reply
+        .get("text")
+        .and_then(json::Value::as_str)
+        .ok_or("No screen returned")?
+        .into())
 }
 
 #[tauri::command]

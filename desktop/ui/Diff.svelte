@@ -7,6 +7,7 @@
   import { agents, canDraft, type Agent, type Task, type Turn } from './chat';
   import Icon from './Icon.svelte';
   import GitActions from './GitActions.svelte';
+  import Editor from './Editor.svelte';
   import Patch from './Patch.svelte';
   import { groups, parseDiff, excerpt, locate, reviewDraft, sameView, type Change, type Changes, type Review } from './diff';
 
@@ -22,6 +23,7 @@
   let loading = $state(false);
   let staging = $state(false);
   let expanded = $state(false);
+  let editor: Editor;
   let revision = 0;
   let view = $state<'workspace' | 'reviews' | 'mine' | Turn>('workspace');
   let mine = $derived(task.reviews.filter(note => note.mine));
@@ -50,6 +52,8 @@
       error = String(e);
     } finally { if (request === revision) loading = false; }
   }
+
+  export function isExpanded() { return expanded; }
 
   export async function refresh() {
     const request = ++revision;
@@ -120,7 +124,9 @@
 {/snippet}
 
 {#snippet send(note: Review)}
-  <button disabled={!canDraft(task, 'Codex')} onclick={() => handoff(note, 'Codex')} title="Add these lines and comment to the Codex draft">Review with Codex</button>
+  {#each agents.filter(name => name !== 'Pi') as reviewer}
+    <button disabled={!canDraft(task, reviewer)} onclick={() => handoff(note, reviewer)} title="Add these lines and comment to the {reviewer} draft">Review with {reviewer}</button>
+  {/each}
   <button disabled={!canDraft(task, 'Pi')} onclick={() => handoff(note, 'Pi')} title="Add these lines and comment to the Pi draft">To Pi</button>
 {/snippet}
 
@@ -200,6 +206,9 @@
         {#if preview && (preview.added || preview.removed)}
           <b class="A">+{preview.added}</b><b class="D">−{preview.removed}</b>
         {/if}
+        {#if preview && selected.status !== 'D'}
+          <button class="icon" title="Edit working file" disabled={loading || staging} onclick={() => { if (selected) void editor.show(selected.path); }}>Edit…</button>
+        {/if}
         {#if preview && (selected.kind === 'unstaged' || selected.kind === 'untracked')}
           <button class="icon" disabled={loading || staging} onclick={stage}>Stage file</button>
         {/if}
@@ -229,6 +238,7 @@
     {/if}
   {/if}
 </section>
+<Editor bind:this={editor} {projectId} taskId={task.id} {refresh}/>
 
 <style>
   .changes { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-left: 1px solid var(--line); background: #161819; }

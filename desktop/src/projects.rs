@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional terms under GPL section 7 apply: see NOTICE.md.
 
-//! An open folder owns tasks, each with two independent scratch chats.
+//! An open folder owns tasks, each with independent scratch chats.
 //! Existing PTYs remain daemon-owned.
 
-use crate::{codex, pi};
+use crate::{claude, codex, pi};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
@@ -22,6 +22,7 @@ pub struct Task {
     folder: String,
     pub pi: pi::Chat,
     pub codex: codex::Chat,
+    pub claude: claude::Chat,
 }
 
 impl Task {
@@ -30,6 +31,7 @@ impl Task {
     }
 
     fn shutdown(&self) {
+        self.claude.shutdown();
         self.codex.shutdown();
         self.pi.shutdown();
     }
@@ -64,6 +66,7 @@ impl Project {
                 folder,
                 pi: pi::Chat::default(),
                 codex: codex::Chat::default(),
+                claude: claude::Chat::default(),
             }),
         );
         id
@@ -230,15 +233,22 @@ pub async fn create_task(
 
 #[tauri::command]
 pub async fn delete_task(
+    app: tauri::AppHandle,
     projects: State<'_, Projects>,
     project_id: usize,
     task_id: usize,
 ) -> Result<(), String> {
+    crate::preview::close(&app, project_id, Some(task_id))?;
     projects.get(project_id)?.remove_task(task_id)
 }
 
 #[tauri::command]
-pub async fn close_project(projects: State<'_, Projects>, project_id: usize) -> Result<(), String> {
+pub async fn close_project(
+    app: tauri::AppHandle,
+    projects: State<'_, Projects>,
+    project_id: usize,
+) -> Result<(), String> {
+    crate::preview::close(&app, project_id, None)?;
     projects.close(project_id)
 }
 

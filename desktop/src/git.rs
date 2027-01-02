@@ -6,6 +6,7 @@
 //! option, pathspec pattern or shell expression.
 
 pub mod actions;
+pub mod editor;
 pub use actions::worktree;
 #[cfg(test)]
 mod tests;

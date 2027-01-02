@@ -45,7 +45,7 @@ small { font-size: 12px; }
   .layout.split.compact { grid-template-columns: minmax(0, 1fr) min(44vw, 780px); }
 }
 aside, main { display: flex; flex-direction: column; min-height: 0; }
-aside { background: #131516; border-right: 1px solid var(--line); padding: 0 12px; user-select: none; }
+aside { background: #131516; border-right: 1px solid var(--line); padding: 0 12px; user-select: none; overflow-y: auto; }
 .brand, header, .section-title, .connection, .actions, .toolbar, .tool, .detail-title, .activity, .footnote, .agent, .folder { display: flex; align-items: center; gap: 10px; }
 .brand, header { min-height: 57px; }
 .brand { padding: 0 9px; font-weight: 620; font-size: 16px; letter-spacing: -.4px; }
@@ -62,7 +62,7 @@ aside { background: #131516; border-right: 1px solid var(--line); padding: 0 12p
 .chat-link svg, .highlight, .online, .suggestions svg { color: var(--mint); }
 .chat-link small, header .new, .detail-title button { margin-left: auto; }
 .section-title { padding-left: 10px; justify-content: space-between; font-size: 13px; font-weight: 550; margin: 14px 0 1px; }
-.sessions { overflow-y: auto; flex: 1; }
+.sessions { overflow-y: auto; flex: 1; min-height: 90px; }
 h3 { margin: 18px 11px 5px; color: #99a1a1; font-size: 10px; font-weight: 580; text-transform: uppercase; letter-spacing: .1em; }
 h3 span { padding-left: 3px; }
 .session { gap: 12px; margin-bottom: 2px; }
@@ -99,7 +99,7 @@ textarea { resize: vertical; width: 100%; display: block; outline: 0; border: 0;
 .composer textarea { min-height: 48px; max-height: 28vh; resize: none; field-sizing: content; }
 textarea::placeholder { color: #939b9b; }
 .toolbar { margin-top: 10px; gap: 8px; font-size: 12px; }
-.agent { color: var(--mint); font-size: 13px; font-weight: 600; gap: 6px; min-width: 0; max-width: 47%; flex: none; }
+.agent { color: var(--mint); font-size: 13px; font-weight: 600; gap: 6px; min-width: 0; max-width: 47%; }
 .agent span, .attachments span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; max-height: 12vh; overflow: auto; }
 .attachments button { max-width: 100%; font-size: 12px; padding: 4px 8px; background: #29322f; }

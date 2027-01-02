@@ -103,6 +103,8 @@ struct Session<W> {
     first_prompt: Option<Value>,
     initialized: bool,
     catalog: Vec<Value>,
+    lookup: &'static str,
+    skills: std::collections::HashMap<String, String>,
     sequence: u64,
     pending: Option<&'static str>,
     stopping: bool,
@@ -121,6 +123,8 @@ impl<W: Write> Session<W> {
             first_prompt: None,
             initialized: false,
             catalog: Vec::new(),
+            lookup: "model/list",
+            skills: Default::default(),
             sequence: 0,
             pending: None,
             stopping: false,
@@ -151,7 +155,7 @@ impl<W: Write> Session<W> {
                 "capabilities":null
             }));
         }
-        // Listing models must not create a thread or submit a turn.
+        // Discovery must not create a thread or submit a turn.
         if let Some(first) = &self.first_prompt {
             let mut params = json!({"cwd":self.folder,"ephemeral":true});
             if let Some(model) = first.get("model") {
@@ -159,16 +163,33 @@ impl<W: Write> Session<W> {
             }
             self.request("thread/start", params)
         } else {
-            self.request("model/list", json!({}))
+            self.list(None)
         }
     }
 
-    fn models(&mut self) -> Result<(), String> {
+    fn list(&mut self, cursor: Option<&str>) -> Result<(), String> {
+        let mut params = match self.lookup {
+            "skills/list" => json!({"cwds":[self.folder], "forceReload":true}),
+            "mcpServerStatus/list" => json!({"detail":"toolsAndAuthOnly", "threadId":self.thread}),
+            _ => json!({}),
+        };
+        if let Some(cursor) = cursor {
+            params["cursor"] = json!(cursor);
+        }
+        self.request(self.lookup, params)
+    }
+
+    fn discover(&mut self, method: &'static str) -> Result<(), String> {
         if self.pending.is_some() || self.turn.is_some() {
             return Err("Codex is already working".into());
         }
+        self.lookup = method;
         self.catalog.clear();
         self.ready()
+    }
+
+    fn models(&mut self) -> Result<(), String> {
+        self.discover("model/list")
     }
 
     fn prompt(
@@ -176,11 +197,19 @@ impl<W: Write> Session<W> {
         message: String,
         images: Vec<String>,
         model: Option<String>,
+        skill: Option<String>,
     ) -> Result<(), String> {
         if self.pending.is_some() || self.turn.is_some() {
             return Err("Codex is already working".into());
         }
         let mut input = vec![json!({"type":"text", "text":message, "text_elements":[]})];
+        if let Some(name) = skill {
+            let path = self
+                .skills
+                .get(&name)
+                .ok_or("Skill unavailable. Refresh skills before sending.")?;
+            input.push(json!({"type":"skill", "name":name, "path":path}));
+        }
         for image in images {
             if !image.starts_with("data:image/") {
                 return Err("Invalid image attachment".into());
@@ -227,11 +256,21 @@ impl<W: Write> Session<W> {
             return Ok(None);
         };
         if let Some(error) = record.get("error") {
-            let reason = error["message"].as_str().unwrap_or("Request failed");
-            let text = format!("Codex {method}: {reason}");
+            // Discovery errors can include the entire endpoint, including its query.
+            let text = if matches!(method, "skills/list" | "mcpServerStatus/list") {
+                let code = error["code"]
+                    .as_i64()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
+                format!("Codex {method} failed{code}. Check the agent configuration.")
+            } else {
+                let reason = error["message"].as_str().unwrap_or("Request failed");
+                format!("Codex {method}: {reason}")
+            };
             self.stopping = false;
             let command = match method {
                 "model/list" => "models",
+                "skills/list" | "mcpServerStatus/list" => "catalog",
                 "turn/start" => "prompt",
                 "turn/interrupt" => "abort",
                 _ => return Err(text),
@@ -247,18 +286,62 @@ impl<W: Write> Session<W> {
                 self.initialized = true;
                 self.ready()?;
             }
-            "model/list" => {
-                let models = result["data"]
+            "skills/list" => {
+                let mut items = Vec::new();
+                self.skills.clear();
+                let row = result["data"]
                     .as_array()
-                    .ok_or("Invalid Codex model list")?;
-                self.catalog
-                    .extend(models.iter().filter_map(crate::models::codex));
-                if let Some(cursor) = result["nextCursor"].as_str() {
-                    self.request("model/list", json!({"cursor":cursor}))?;
-                } else {
+                    .and_then(|rows| rows.iter().find(|r| r["cwd"] == self.folder));
+                let Some(skills) = row.and_then(|r| r["skills"].as_array()) else {
                     return Ok(Some(
-                        json!({"type":"models", "models":std::mem::take(&mut self.catalog)}),
+                        json!({"type":"rejected","command":"catalog","text":"No skills response for this task folder."}),
                     ));
+                };
+                for skill in skills {
+                    let (Some(name), Some(path)) = (skill["name"].as_str(), skill["path"].as_str())
+                    else {
+                        continue;
+                    };
+                    if skill["enabled"] != true || self.skills.contains_key(name) {
+                        continue;
+                    }
+                    self.skills.insert(name.into(), path.into());
+                    items.push(json!({"name":name, "description":skill["description"].as_str()}));
+                }
+                return Ok(Some(
+                    json!({"type":"catalog","kind":"skills","items":items}),
+                ));
+            }
+            "model/list" | "mcpServerStatus/list" => {
+                let rows = result["data"].as_array().ok_or("Invalid Codex catalog")?;
+                if method == "model/list" {
+                    self.catalog
+                        .extend(rows.iter().filter_map(crate::models::codex));
+                } else {
+                    // Server URLs, auth details, schemas, resources and raw errors stay out of the webview.
+                    for server in rows {
+                        let Some(name) = server["name"].as_str() else {
+                            continue;
+                        };
+                        let tools = server["tools"].as_object().filter(|t| !t.is_empty());
+                        if let Some(tools) = tools {
+                            for tool in tools.keys() {
+                                self.catalog.push(json!({"server":name,"name":tool}));
+                            }
+                        } else {
+                            self.catalog.push(json!({"server":name,"name":"", "description":if server["toolsError"].is_string() {"Discovery failed"} else {"No tools"}}));
+                        }
+                    }
+                }
+                if let Some(cursor) = result["nextCursor"].as_str() {
+                    self.list(Some(cursor))?;
+                } else {
+                    let items = std::mem::take(&mut self.catalog);
+                    return Ok(Some(if method == "model/list" {
+                        json!({"type":"models", "models":items})
+                    } else {
+                        json!({"type":"catalog","kind":"mcp","items":items})
+                    }));
                 }
             }
             "thread/start" => {
@@ -352,14 +435,15 @@ impl<W: Write> Session<W> {
                 self.stopping = false;
                 self.turn = None;
                 self.requests = Requests::default();
-                let error = if turn["status"] == "failed" {
-                    Some(
+                let error = match turn["status"].as_str() {
+                    Some("completed" | "interrupted") => None,
+                    Some("failed") => Some(
                         turn["error"]["message"]
                             .as_str()
+                            .filter(|s| !s.is_empty())
                             .unwrap_or("Codex turn failed"),
-                    )
-                } else {
-                    None
+                    ),
+                    _ => Some("Unexpected Codex turn status"),
                 };
                 return Ok(Some(
                     json!({"type":"settled", "aborted":turn["status"] == "interrupted", "error":error}),
@@ -470,6 +554,23 @@ pub async fn codex_models(
 }
 
 #[tauri::command]
+pub async fn codex_catalog(
+    projects: State<'_, Projects>,
+    project_id: usize,
+    task_id: usize,
+    kind: String,
+) -> Result<(), String> {
+    let method = match kind.as_str() {
+        "skills" => "skills/list",
+        "mcp" => "mcpServerStatus/list",
+        _ => return Err("Unknown catalog".into()),
+    };
+    let task = projects.task(project_id, task_id)?;
+    task.directory()?;
+    task.codex.with_session(|session| session.discover(method))
+}
+
+#[tauri::command]
 pub async fn codex_prompt(
     projects: State<'_, Projects>,
     project_id: usize,
@@ -477,11 +578,12 @@ pub async fn codex_prompt(
     message: String,
     images: Vec<String>,
     model: Option<String>,
+    skill: Option<String>,
 ) -> Result<(), String> {
     let task = projects.task(project_id, task_id)?;
     task.directory()?;
     task.codex
-        .with_session(|session| session.prompt(message, images, model))
+        .with_session(|session| session.prompt(message, images, model, skill))
 }
 
 #[tauri::command]

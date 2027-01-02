@@ -18,7 +18,7 @@
       const { id: taskId, agent, chats } = task;
       const chat = chats[agent];
       const id = question.id;
-      await invoke(agent === 'Pi' ? 'answer' : 'codex_answer', { projectId, taskId, id, value: response });
+      await invoke(agent === 'Pi' ? 'answer' : `${agent.toLowerCase()}_answer`, { projectId, taskId, id, value: response });
       dismiss(chat, id);
     } catch (e) {
       error = String(e);

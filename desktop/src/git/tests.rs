@@ -6,10 +6,10 @@ use super::*;
 use std::fs;
 use std::path::PathBuf;
 
-struct Repo(PathBuf);
+pub(super) struct Repo(pub(super) PathBuf);
 
 impl Repo {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let folder = std::env::temp_dir().join(format!(
             "namvan-git-{}-{:?}",
             std::process::id(),
@@ -24,7 +24,7 @@ impl Repo {
         assert_eq!(changes(repo.folder()).unwrap()["files"], json!([]));
         repo
     }
-    fn folder(&self) -> &str {
+    pub(super) fn folder(&self) -> &str {
         self.0.to_str().unwrap()
     }
 }

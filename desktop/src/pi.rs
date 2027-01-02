@@ -142,6 +142,24 @@ fn project(record: &Value) -> Option<Value> {
         "response" if record["success"] == false => json!({
             "type":"rejected", "command":record["command"], "text":record["error"]
         }),
+        "response" if record["command"] == "get_commands" => {
+            let Some(commands) = record["data"]["commands"].as_array() else {
+                return Some(
+                    json!({"type":"rejected","command":"get_commands","text":"Invalid Pi command catalog."}),
+                );
+            };
+            let items: Vec<_> = commands
+                .iter()
+                .filter_map(|command| {
+                    let name = command["name"].as_str()?.strip_prefix("skill:")?;
+                    (command["source"] == "skill"
+                        && !name.is_empty()
+                        && !name.contains(char::is_whitespace))
+                    .then(|| json!({"name":name,"description":command["description"].as_str()}))
+                })
+                .collect();
+            json!({"type":"catalog","kind":"skills","items":items})
+        }
         "response" if record["command"] == "get_available_models" => {
             let models: Vec<_> = record["data"]["models"]
                 .as_array()?
@@ -178,6 +196,18 @@ pub async fn open_pi(
     let task = projects.task(project_id, task_id)?;
     task.pi
         .open(&mut crate::projects::agent("pi", task.directory()?), events)
+}
+
+#[tauri::command]
+pub async fn pi_skills(
+    projects: State<'_, Projects>,
+    project_id: usize,
+    task_id: usize,
+) -> Result<(), String> {
+    projects
+        .task(project_id, task_id)?
+        .pi
+        .send(json!({"type":"get_commands"}))
 }
 
 #[tauri::command]
@@ -360,6 +390,18 @@ mod tests {
         assert_eq!(
             project(&event).unwrap(),
             json!({"type":"final", "text":"", "error":null, "tokens":123})
+        );
+    }
+
+    #[test]
+    fn skill_picker_omits_commands_and_source_paths() {
+        let reply = json!({"type":"response","command":"get_commands","success":true,"data":{"commands":[
+            {"name":"skill:review","source":"skill","description":"Check","sourceInfo":{"path":"private"}},
+            {"name":"other","source":"extension"}, {"name":"skill:fake","source":"prompt"}
+        ]}});
+        assert_eq!(
+            project(&reply).unwrap(),
+            json!({"type":"catalog","kind":"skills","items":[{"name":"review","description":"Check"}]})
         );
     }
 

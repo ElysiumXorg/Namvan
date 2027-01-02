@@ -4,7 +4,17 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { excerpt, locate, parseDiff, reviewDraft, sameView } from '../ui/diff.ts';
+import { editText, excerpt, locate, parseDiff, reviewDraft, sameView } from '../ui/diff.ts';
+
+test('editor preserves line endings, BOM and missing final newline and detects mixed files', () => {
+  for (const original of ['', 'one\n', '\uFEFFone\r\ntwo', 'one\rtwo\r']) {
+    const { text, ending, mixed } = editText(original);
+    assert.equal(mixed, false);
+    assert.ok(!text.includes('\r'));
+    assert.equal(text.replaceAll('\n', ending), original);
+  }
+  assert.equal(editText('one\r\ntwo\n').mixed, true);
+});
 
 test('diff numbers follow each hunk, including added lines that resemble file headers', () => {
   const patch = ['--- a/file', '+++ b/file', '@@ -2,2 +2,3 @@', ' a', '-old', '\\ No newline at end of file',

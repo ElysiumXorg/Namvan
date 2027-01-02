@@ -1616,6 +1616,7 @@ dependencies = [
 name = "namvan-desktop"
 version = "0.2.1"
 dependencies = [
+ "libc",
  "namvan",
  "objc2-app-kit",
  "objc2-foundation",

@@ -4,9 +4,11 @@
 
 import type { Review } from './diff';
 
-export const agents = ['Pi', 'Codex'] as const;
+export const agents = ['Pi', 'Codex', 'Claude'] as const;
 export type Agent = typeof agents[number];
 export type Model = { id: string; provider?: string; name: string; images: boolean };
+export type Catalog = 'skills' | 'mcp';
+export type Resource = { name: string; description?: string; server?: string };
 
 export type Question = {
   type: 'dialog'; id: string; method: 'confirm' | 'input' | 'editor' | 'select' | 'approval' | 'questions';
@@ -23,6 +25,9 @@ export type Turn = { patch: string };
 export type Update = Question | Tool
   | { type: 'started' | 'handled' }
   | { type: 'tokens'; total: number }
+  | { type: 'usage'; tokens: number }
+  | { type: 'permissions'; mode: string }
+  | { type: 'catalog'; kind: Catalog; items: Resource[] }
   | { type: 'quota'; windows: Quota[] }
   | { type: 'patch'; patch: string }
   | { type: 'models'; models: Model[] }
@@ -42,7 +47,9 @@ export function freshChat() {
     draft: '', files: [] as File[], entries: [] as Entry[], questions: [] as Dialog[], partial: -1,
     followUps: [] as FollowUp[], turns: [] as Turn[], tokens: null as number | null, quota: [] as Quota[],
     model: null as Model | null, models: [] as Model[], loadingModels: false, switchingModel: false, modelError: '',
-    preparing: false, pending: false, running: false, open: false,
+    preparing: false, pending: false, running: false, open: false, permissionMode: '',
+    lastReplyFailed: false, unseen: null as 'Turn ended' | 'Error' | null,
+    skills: null as Resource[] | null, mcp: null as Resource[] | null, skill: '', loadingCatalog: false, catalogError: '',
   };
 }
 export type Chat = ReturnType<typeof freshChat>;
@@ -50,11 +57,16 @@ export type Chat = ReturnType<typeof freshChat>;
 export type Task = {
   id: number; title: string; done: boolean; agent: Agent; chats: Record<Agent, Chat>;
   terminals: number[]; folder: string; reviews: Review[]; selection?: Review;
+  preview: string;
+  automation: { script: string; after: Agent | ''; starting: boolean; error: string; last?: { name: string; pid: number } };
 };
 export type Project = { id: number; folder: string; tasks: Task[]; activeId: number };
 
 export function freshTask(id: number, title: string, folder: string): Task {
-  return { id, title, folder, done: false, agent: 'Pi', chats: { Pi: freshChat(), Codex: freshChat() }, terminals: [], reviews: [] };
+  return {
+    id, title, folder, done: false, agent: 'Pi', chats: { Pi: freshChat(), Codex: freshChat(), Claude: freshChat() },
+    terminals: [], reviews: [], preview: '', automation: { script: '', after: '', starting: false, error: '' },
+  };
 }
 
 export function freshProject(id: number, folder: string): Project {
@@ -71,7 +83,7 @@ export function openProject(projects: Project[], info: Pick<Project, 'id' | 'fol
 
 export function status(chat: Chat) {
   if (chat.questions.length) return 'Waiting';
-  if (chat.preparing || chat.pending || chat.running || chat.loadingModels || chat.switchingModel) return 'Working';
+  if (chat.preparing || chat.pending || chat.running || chat.loadingModels || chat.switchingModel || chat.loadingCatalog) return 'Working';
   if (chat.followUps.length) return 'Question';
   return chat.open ? 'Idle' : 'Ready';
 }
@@ -86,7 +98,7 @@ export function taskStatus(task: Task) {
 
 // An async question deserves attention but doesn't hold a process open.
 export function taskBusy(task: Task) {
-  return agents.some(agent => {
+  return task.automation.starting || agents.some(agent => {
     const state = status(task.chats[agent]);
     return state === 'Working' || state === 'Waiting';
   });
@@ -102,6 +114,39 @@ export function hasQuestion(project: Project) {
 
 export function inUse(project: Project) {
   return project.tasks.some(taskBusy);
+}
+
+export type ChatNotice = {
+  projectId: number; taskId: number; title: string; folder: string; agent: Agent;
+  kind: 'Waiting' | 'Question' | NonNullable<Chat['unseen']>;
+};
+
+function noticeKind(task: Task, agent: Agent) {
+  const chat = task.chats[agent];
+  if (chat.questions.length) return 'Waiting';
+  if (task.done) return null;
+  // Preparing a reply or looking up models doesn't resolve a follow-up.
+  return !chat.running && chat.followUps.length ? 'Question' : chat.unseen;
+}
+
+// One live row per chat. Do not copy messages, requests or tool output into a log.
+export function notifications(projects: Project[]) {
+  const rows: ChatNotice[] = [];
+  for (const project of projects) for (const task of project.tasks) for (const agent of agents) {
+    const kind = noticeKind(task, agent);
+    if (kind) rows.push({ projectId: project.id, taskId: task.id, title: task.title, folder: project.folder, agent, kind });
+  }
+  const order = ['Waiting', 'Question', 'Error', 'Turn ended'];
+  return rows.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+}
+
+export function selectNotification(projects: Project[], notice: ChatNotice) {
+  const project = projects.find(p => p.id === notice.projectId);
+  const task = project?.tasks.find(t => t.id === notice.taskId);
+  if (!project || !task || noticeKind(task, notice.agent) !== notice.kind) return false;
+  project.activeId = task.id;
+  task.agent = notice.agent;
+  return true;
 }
 
 export function replyText(chat: Chat) {
@@ -125,6 +170,25 @@ export function addDraft(task: Task, agent: Agent, text: string) {
   return true;
 }
 
+// Catalog selection edits the draft only. Never put a server description or
+// configuration in the prompt, or invoke a tool on the user's behalf.
+export function addResource(chat: Chat, agent: Agent, kind: Catalog, item: Resource) {
+  if (!item.name || !chat[kind]?.includes(item) || chat.loadingCatalog || chat.preparing || chat.running || chat.pending) return;
+  if (kind === 'mcp' && item.server && agent === 'Codex') {
+    const tool = JSON.stringify({ server: item.server, tool: item.name });
+    chat.draft += `${chat.draft ? '\n\n' : ''}Use this MCP tool: ${tool}\n`;
+  } else if (kind === 'skills' && agent === 'Codex') chat.skill = item.name;
+  else if (kind === 'skills' && agent === 'Pi') chat.draft = `/skill:${item.name} ${chat.draft}`;
+}
+
+// A terminal status, model lookup, retry or unaccepted prompt is not a turn.
+// Check the owning chat before applying the event that clears its running flag.
+export function shouldRun(task: Task, agent: Agent, chat: Chat, event: Update) {
+  return event.type === 'settled' && event.aborted === false && event.error == null && !task.done &&
+    task.chats[agent] === chat && task.automation.after === agent && !!task.automation.script.trim() &&
+    chat.running && !chat.lastReplyFailed && !chat.questions.length && !chat.followUps.length;
+}
+
 export function dismiss(chat: Chat, id: string) {
   chat.questions = chat.questions.filter(q => q.id !== id);
 }
@@ -141,6 +205,17 @@ function finish(chat: Chat) {
 export function update(chat: Chat, event: Update) {
   const entries = chat.entries;
   switch (event.type) {
+    case 'catalog':
+      chat[event.kind] = event.items;
+      chat.loadingCatalog = false;
+      chat.catalogError = '';
+      break;
+    case 'permissions':
+      chat.permissionMode = event.mode;
+      break;
+    case 'usage':
+      chat.tokens = (chat.tokens ?? 0) + event.tokens;
+      break;
     case 'models':
       chat.models = event.models;
       chat.loadingModels = false;
@@ -153,7 +228,11 @@ export function update(chat: Chat, event: Update) {
       // Wait for turn acceptance: a rejected send must keep the choices.
       chat.followUps = [];
       chat.pending = false;
-      if (!chat.running) chat.turns.push({ patch: '' });
+      if (!chat.running) {
+        chat.unseen = null;
+        chat.lastReplyFailed = false;
+        chat.turns.push({ patch: '' });
+      }
       chat.running = true;
       break;
     case 'tokens':
@@ -182,6 +261,8 @@ export function update(chat: Chat, event: Update) {
     case 'final': {
       // Pi reports one usage record per assistant message, including tool calls.
       if (event.tokens != null) chat.tokens = (chat.tokens ?? 0) + event.tokens;
+      // Pi can retry after a message error. Only the last reply counts at settlement.
+      chat.lastReplyFailed = !!event.error;
       if (event.followUps?.length) chat.followUps.push(...event.followUps);
       const text = event.text || event.followUps?.map(q => q.title).join('\n') || '';
       const message = { type: 'assistant' as const, text };
@@ -212,21 +293,31 @@ export function update(chat: Chat, event: Update) {
       entries.push({ type: 'notice', text: event.text });
       break;
     case 'settled':
-      finish(chat);
       if (event.aborted || event.error) chat.followUps = [];
+      if (chat.running && !event.aborted && !chat.followUps.length) {
+        chat.unseen = event.error || chat.lastReplyFailed ? 'Error' : 'Turn ended';
+      }
+      finish(chat);
       if (event.aborted) entries.push({ type: 'notice', text: 'Stopped' });
       if (event.error) entries.push({ type: 'error', text: event.error });
       break;
     case 'rejected':
+      if (event.command === 'catalog' || event.command === 'get_commands') {
+        chat.loadingCatalog = false;
+        chat.catalogError = event.text;
+        break;
+      }
       if (['models', 'get_available_models', 'set_model', 'get_state'].includes(event.command)) {
         if (event.command !== 'get_state') chat.loadingModels = chat.switchingModel = false;
         chat.modelError = event.text;
         break;
       }
+      if (event.command === 'prompt') chat.unseen = 'Error';
       if (event.command !== 'abort') chat.pending = false;
       entries.push({ type: 'error', text: event.text });
       break;
     case 'closed':
+      if (chat.running || chat.pending || chat.questions.length || chat.followUps.length) chat.unseen = 'Error';
       finish(chat);
       chat.followUps = [];
       chat.open = chat.loadingModels = chat.switchingModel = false;
@@ -234,7 +325,11 @@ export function update(chat: Chat, event: Update) {
       chat.quota = [];
       chat.model = null;
       chat.models = [];
+      chat.permissionMode = '';
       chat.modelError = event.message;
+      chat.catalogError = event.message;
+      chat.loadingCatalog = false;
+      chat.skills = chat.mcp = null;
       entries.push({ type: 'error', text: event.message });
       break;
     case 'reset':

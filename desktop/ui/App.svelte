@@ -4,6 +4,7 @@
 <script lang="ts">
   import { Channel, invoke } from '@tauri-apps/api/core';
   import { onMount, tick } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
   import Icon from './Icon.svelte';
   import Diff from './Diff.svelte';
   import Delegate from './Delegate.svelte';
@@ -12,9 +13,13 @@
   import Projects from './Projects.svelte';
   import Tasks from './Tasks.svelte';
   import Models from './Models.svelte';
+  import Notifications from './Notifications.svelte';
+  import Resources from './Resources.svelte';
+  import TaskTools from './TaskTools.svelte';
+  import FinalScreen from './FinalScreen.svelte';
   import { prepare } from './attachments';
   import { activeTask, addDraft, agents, freshChat, freshProject, update, dismiss, status, waiting, hasQuestion, replyText,
-    type Agent, type Chat, type Model, type Project, type Task, type Update } from './chat';
+    shouldRun, type Agent, type Catalog, type Chat, type Model, type Project, type Task, type Update } from './chat';
 
   type Session = {
     name: string; pid: number; agent: string | null; parent: string | null;
@@ -36,6 +41,7 @@
   let folder = $derived(project.folder);
   let task = $derived(activeTask(project));
   let models: Models;
+  let resources: Resources;
   let delegate: Delegate;
   let filePicker = $state<HTMLInputElement>();
   let attention = $derived(projects.filter(p => p.id !== currentId && (waiting(p) || hasQuestion(p))).length);
@@ -44,6 +50,7 @@
   let selected = $state('');
   let attached = $state<{ name: string; pid: number }>();
   let sidebar = $state(true);
+  const narrow = new MediaQuery('(max-width: 1040px)');
   let changes = $state(false);
   let showChanges = $derived(changes && !selected && !!folder);
   let diff = $state<Diff>();
@@ -69,15 +76,14 @@
   let chat = $derived(task.chats[agent]);
   let chatLinks = $derived(agents.map(name => ({ name, state: status(task.chats[name]) })));
   let busy = $derived(chat.preparing || chat.pending || chat.running);
-  let modelBusy = $derived(chat.loadingModels || chat.switchingModel);
+  let modelBusy = $derived(chat.loadingModels || chat.switchingModel || chat.loadingCatalog);
   let question = $derived(chat.questions[0]);
   let outgoing = $derived(replyText(chat));
 
   function draft(to: Task, agent: Agent, text: string) {
     if (!project.tasks.includes(to) || !addDraft(to, agent, text)) return;
     project.activeId = to.id;
-    if (matchMedia('(max-width: 1040px)').matches) changes = false;
-    activate(currentId);
+    revealChat(currentId);
     void tick().then(() => {
       editor?.focus();
       editor?.setSelectionRange(to.chats[agent].draft.length, to.chats[agent].draft.length);
@@ -95,6 +101,19 @@
     scrollToEnd();
   }
 
+  function revealChat(id: number) {
+    if (narrow.current) changes = false;
+    activate(id);
+  }
+
+  // A result can arrive behind another chat, terminal, dialog or Changes.
+  // Recheck when it comes into view, before updating the badge.
+  function markSeen() {
+    if (selected || !chat.unseen || (showChanges && (narrow.current || diff?.isExpanded()))) return;
+    if (!document.hidden && document.hasFocus() && !document.querySelector('dialog[open]')) chat.unseen = null;
+  }
+  $effect.pre(markSeen);
+
   onMount(() => {
     const events = new Channel<Snapshot>();
     events.onmessage = next => {
@@ -106,6 +125,10 @@
       const live = new Set(next.sessions.filter(s => s.running).map(s => s.pid));
       for (const p of projects) for (const t of p.tasks) {
         if (t.terminals.some(pid => !live.has(pid))) t.terminals = t.terminals.filter(pid => live.has(pid));
+        const last = t.automation.last;
+        if (last && !next.sessions.some(s => s.private && s.name === last.name && s.pid === last.pid)) {
+          t.automation.last = undefined;
+        }
       }
       if (attached) {
         const renamed = next.sessions.find(s => s.running && s.pid === attached?.pid);
@@ -148,6 +171,21 @@
     finally { saving = false; }
   }
 
+  async function runAutomation(projectId: number, owner: Task) {
+    const job = owner.automation;
+    if (owner.done || !job.script.trim()) return;
+    job.starting = true;
+    job.error = '';
+    try {
+      const created = await invoke<{name: string; pid: number}>('run_automation', {
+        projectId, taskId: owner.id, script: job.script,
+      });
+      job.last = created;
+      owner.terminals.push(created.pid);
+    } catch (e) { job.error = String(e); }
+    finally { job.starting = false; }
+  }
+
   function scrollToEnd() {
     void tick().then(() => { if (transcript) transcript.scrollTop = transcript.scrollHeight; });
   }
@@ -155,8 +193,6 @@
   function receive(target: Chat, event: Update) {
     const follow = target === chat && (!transcript || transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 60);
     update(target, event);
-    if (event.type === 'settled' && diff && projects.some(p => p.tasks.some(t =>
-        t.folder === task.folder && agents.some(name => target === t.chats[name])))) void diff.refresh();
     if (event.type === 'dialog' && event.timeout != null) {
       setTimeout(() => dismiss(target, event.id), event.timeout);
     }
@@ -166,6 +202,7 @@
   function fail(target: Chat, e: unknown) {
     target.pending = false;
     target.entries.push({ type: 'error', text: String(e) });
+    target.unseen = 'Error';
     if (target === chat) scrollToEnd();
   }
 
@@ -180,12 +217,31 @@
     let closed = false;
     events.onmessage = event => {
       if (event.type === 'closed') closed = true;
+      if (event.type === 'settled') {
+        const source = projects.find(p => p.id === address.projectId)?.tasks.find(t => t.id === address.taskId);
+        if (source && source.chats[owner] === target) {
+          if (shouldRun(source, owner, target, event)) void runAutomation(address.projectId, source);
+          if (diff && source.folder === task.folder) void diff.refresh();
+        }
+      }
       receive(target, event);
     };
-    await invoke(owner === 'Pi' ? 'open_pi' : 'open_codex', { ...address, events });
+    await invoke(`open_${owner.toLowerCase()}`, { ...address, events });
     if (closed) throw new Error(`${owner} exited during startup.`);
     target.open = true;
     target.modelError = '';
+  }
+
+  async function loadCatalog(kind: Catalog) {
+    if (busy || modelBusy || question) return;
+    const { address, owner, target } = destination();
+    target.loadingCatalog = true;
+    target.catalogError = '';
+    try {
+      await open(target, owner, address);
+      if (owner === 'Pi') await invoke('pi_skills', address);
+      else await invoke('codex_catalog', { ...address, kind });
+    } catch (e) { target.loadingCatalog = false; target.catalogError = String(e); }
   }
 
   async function loadModels() {
@@ -195,7 +251,7 @@
     target.modelError = '';
     try {
       await open(target, owner, address);
-      await invoke(owner === 'Pi' ? 'pi_models' : 'codex_models', address);
+      await invoke(`${owner.toLowerCase()}_models`, address);
     } catch (e) { target.loadingModels = false; target.modelError = String(e); }
   }
 
@@ -205,14 +261,14 @@
     if (owner === 'Codex') { target.model = model; return; }
     target.switchingModel = true;
     try {
-      await invoke('pi_set_model', { ...address, provider: model.provider, modelId: model.id });
+      await invoke(`${owner.toLowerCase()}_set_model`, { ...address, provider: model.provider, modelId: model.id });
     } catch (e) { target.switchingModel = false; target.modelError = String(e); }
   }
 
   async function send() {
     if (!folder || task.done || busy || modelBusy || question || (!outgoing.trim() && !chat.files.length)) return;
     const { address, owner, target } = destination();
-    const { files, model } = target;
+    const { files, model, skill } = target;
     const draft = outgoing;
     // Keep files with their original draft until the local process accepts
     // the write. A failed read must not mix them into a later message.
@@ -220,11 +276,13 @@
     try {
       const content = await prepare(draft, files, model?.images);
       await open(target, owner, address);
-      target.entries.push({ type: 'user', text: draft, files: files.map(file => file.name) });
+      const names = files.map(file => file.name);
+      if (skill) names.unshift(`$${skill}`);
+      target.entries.push({ type: 'user', text: draft, files: names });
       if (target === chat) scrollToEnd();
-      if (owner === 'Pi') await invoke('prompt', { ...address, ...content });
-      else await invoke('codex_prompt', { ...address, ...content, model: model?.id ?? null });
-      target.draft = '';
+      if (owner === 'Codex') await invoke('codex_prompt', { ...address, ...content, model: model?.id ?? null, skill: skill || null });
+      else await invoke(owner === 'Pi' ? 'prompt' : 'claude_prompt', { ...address, ...content });
+      target.draft = target.skill = '';
       target.files = [];
     } catch (e) { fail(target, e); }
     finally { target.preparing = false; }
@@ -238,21 +296,30 @@
     else {
       target.pending = true;
       if (owner === 'Pi') invoke('reset_chat', address).catch(e => fail(target, e));
-      else invoke('reset_codex', address).then(() => { chats.Codex = { ...freshChat(), model: target.model }; }).catch(e => fail(target, e));
+      else invoke(`reset_${owner.toLowerCase()}`, address).then(() => {
+        chats[owner] = { ...freshChat(), model: owner === 'Codex' ? target.model : null };
+      }).catch(e => fail(target, e));
     }
     editor?.focus();
   }
 
   function stop() {
     const { address, owner, target } = destination();
-    invoke(owner === 'Pi' ? 'abort' : 'codex_abort', address).catch(e => fail(target, e));
+    invoke(owner === 'Pi' ? 'abort' : `${owner.toLowerCase()}_abort`, address).catch(e => fail(target, e));
   }
 </script>
+
+<svelte:window onfocus={markSeen}/>
+<svelte:document onvisibilitychange={markSeen} onclosecapture={markSeen}/>
 
 <div class={['layout', { compact: !sidebar, split: showChanges }]}>
   {#if sidebar}
     <aside>
-      <div class="brand"><span class="mark"><Icon name="mark" size={17} /></span>Namvan</div>
+      <div class="brand"><span class="mark"><Icon name="mark" size={17} /></span>Namvan
+        {#if folder}
+          {#key task}<TaskTools projectId={currentId} {task} sessions={snapshot.sessions} run={runAutomation} inspect={viewSession}/>{/key}
+        {/if}
+      </div>
       <button class="nav project-picker" aria-label="Projects" title={folder || 'Open project'} onclick={() => picker.show()}>
         <Icon name="folder" size={18}/><span>{folder.split('/').pop() || folder || 'Open project'}</span>
         {#if attention}<small class="highlight">{attention} {attention === 1 ? 'needs' : 'need'} input</small>{:else}<Icon name="plus"/>{/if}
@@ -326,6 +393,7 @@
           <button class="new" onclick={() => activate(currentId)}><Icon name="chat"/> Back to {agent}</button>
         {/if}
       {/if}
+      <Notifications {projects} activate={revealChat}/>
     </header>
     {#if snapshot.warning}<div class="warning">{snapshot.warning}</div>{/if}
     {#if attached}
@@ -354,6 +422,8 @@
             {/if}
             <p>{active.running ? 'Or attach from the CLI' : 'Resume in a terminal'}</p>
             <code>namvan {active.running ? 'attach' : 'resume'} {active.name}</code>
+          {:else if !active.restored}
+            {#key `${active.pid}:${active.name}`}<FinalScreen name={active.name} pid={active.pid}/>{/key}
           {/if}
         {:else}
           <p>{snapshot.error ? 'Waiting for the daemon…' : 'Session unavailable. Select a session in the sidebar.'}</p>
@@ -368,6 +438,7 @@
             <div class="emblem"><Icon name="mark" size={29}/></div>
             <h1>What are we working on?</h1>
             <p>Start a scratch conversation with {agent} in this folder.</p>
+            {#if agent === 'Claude'}<p>Claude uses your CLI permissions and may act without asking.</p>{/if}
             <div class="suggestions">
               {#each examples as example}
                 <button disabled={chat.preparing} onclick={() => { chat.draft = example.text; editor?.focus(); }}><Icon name={example.icon}/>{example.title}</button>
@@ -419,8 +490,9 @@
                 chat.files.push(...Array.from(input.files ?? [])); input.value = '';
               }}/>
             {/key}
-            {#if chat.files.length}
+            {#if chat.skill || chat.files.length}
               <div class="attachments">
+                {#if chat.skill}<button disabled={chat.preparing} aria-label="Remove skill {chat.skill}" onclick={() => { chat.skill = ''; }}><span>${chat.skill}</span><Icon name="close" size={12}/></button>{/if}
                 {#each chat.files as file, index}
                   <button disabled={chat.preparing} title={file.name} aria-label="Remove {file.name}" onclick={() => chat.files.splice(index, 1)}><span>{file.name}</span><Icon name="close" size={12}/></button>
                 {/each}
@@ -438,6 +510,9 @@
               }}></textarea>
             <div class="toolbar">
               <button class="icon attach" disabled={chat.preparing} aria-label="Attach files" title="Attach text files or images" onclick={() => filePicker?.click()}><Icon name="clip" size={18}/></button>
+              {#if agent !== 'Claude'}
+                <button class="icon" aria-label="Skills and tools" title={agent === 'Pi' ? 'Pi skills' : 'Skills and MCP tools'} disabled={busy || modelBusy} onclick={() => resources.show()}><Icon name="library" size={18}/></button>
+              {/if}
               <button class="icon agent" aria-label="Choose {agent} model" title={chat.model?.id ?? 'Choose model'} disabled={busy || modelBusy} onclick={() => models.show()}>
                 <Icon name="spark"/><span>{modelBusy ? 'Loading…' : chat.model?.name ?? `${agent} · Default`}</span>
               </button>
@@ -450,7 +525,11 @@
             </div>
           </div>
         {/if}
-        <div class="footnote"><Icon name="clock" size={13}/> Temporary · Cleared on quit <Usage {agent} {chat}/></div>
+        <div class="footnote">
+          <Icon name="clock" size={13}/> Temporary · Cleared on quit
+          {#if chat.permissionMode}<span>Permissions: {chat.permissionMode}</span>{/if}
+          <Usage {agent} {chat}/>
+        </div>
       </div>
     {/if}
   </main>
@@ -461,6 +540,7 @@
 
 <Projects bind:this={picker} bind:projects current={project} {activate}/>
 <Models bind:this={models} {agent} {chat} refresh={loadModels} choose={chooseModel}/>
+<Resources bind:this={resources} {agent} {chat} load={loadCatalog}/>
 <Delegate bind:this={delegate} tasks={project.tasks} source={task} {draft}/>
 
 <dialog bind:this={modal} aria-labelledby="session-title">
@@ -470,7 +550,10 @@
       <button type="button" class="icon" aria-label="Cancel" onclick={() => modal.close()}><Icon name="close"/></button>
     </div>
     {#if action === 'create'}
-      <label>Program<select bind:value={program}><option value="shell">Shell</option><option value="pi">Pi CLI</option><option value="codex">Codex CLI</option></select></label>
+      <label>Program<select bind:value={program}>
+        <option value="shell">Shell</option><option value="pi">Pi CLI</option><option value="codex">Codex CLI</option>
+        <option value="claude">Claude Code</option><option value="kiro-cli">Kiro CLI</option><option value="agy">Antigravity CLI</option>
+      </select></label>
       <p class="path">{task.folder}</p>
     {/if}
     <label>Name<input bind:value={name} placeholder="Automatic" required={action === 'rename'} /></label>

@@ -86,14 +86,14 @@
     {#if editing}
       <label class="toggle"><input type="checkbox" bind:checked={done} disabled={saving || taskBusy(editing)}/> Completed</label>
       <p>{editing.folder}</p>
-      <p>Deleting clears both chats, reviews and drafts. Terminal sessions, worktrees and branches stay intact.</p>
+      <p>Deleting clears chats, reviews, drafts, preview and automation. Terminal processes, worktrees and branches stay intact.</p>
     {:else}
       <label class="toggle"><input type="checkbox" bind:checked={separate} disabled={saving}/> New Git worktree</label>
       {#if separate}
         <label>New branch<input required bind:value={branch} disabled={saving} spellcheck="false" placeholder="feature/login" /></label>
         <p>Starts at HEAD in a sibling folder next to the repository, without uncommitted edits. The worktree and branch remain after deletion or quit.</p>
       {:else}
-        <p>Separate Pi and Codex chats, sharing files in {folder}.</p>
+        <p>Separate Pi, Codex and Claude chats, sharing files in {folder}.</p>
       {/if}
     {/if}
     {#if error}<p class="error">{error}</p>{/if}

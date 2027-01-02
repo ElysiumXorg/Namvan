@@ -26,7 +26,7 @@
 <dialog bind:this={dialog} aria-labelledby="models-title" onclose={() => { visible = false; }}>
   <div class="detail-title">
     <h2 id="models-title">{agent} model</h2>
-    <button class="icon" aria-label="Refresh models" disabled={chat.loadingModels} onclick={refresh}><Icon name="refresh"/></button>
+    {#if agent !== 'Claude'}<button class="icon" aria-label="Refresh models" disabled={chat.loadingModels} onclick={refresh}><Icon name="refresh"/></button>{/if}
     <button class="icon" aria-label="Close models" onclick={() => dialog.close()}><Icon name="close"/></button>
   </div>
   <input bind:this={search} aria-label="Search models" type="search" placeholder="Search models and providers" bind:value={query}/>
