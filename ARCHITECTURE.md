@@ -2,6 +2,28 @@
 
 `namvan` is one binary with three roles: a background daemon, a CLI client, and a full-screen UI. The daemon owns PTYs, session state, terminal screen models, mailboxes, and client connections. Clients speak a local framed protocol on a Unix socket. The UI is a protocol client. It does not embed a second session engine.
 
+The optional [macOS desktop client](desktop/README.md) shares the Rust connection and framing code in `src/lib.rs` and `src/proto.rs`. It subscribes before listing sessions, refreshes on events and quiet read timeouts, and reconnects after disconnects. It never uses `watch` to populate the sidebar: that would resize a PTY.
+
+`desktop/src/projects.rs` keeps projects and tasks in memory. Canonical folders get a new project ID on each reopen. Task IDs are never reused within a project. Each task starts independent Pi RPC and Codex App Server processes on demand, without the launching PTY's session identity. Commands and dialog responses carry both IDs; incoming events stay bound to the originating chat. Closing a project ends its scratch chats, not its PTYs.
+
+`desktop/src/terminal.rs` opens a separate `attach` connection only on explicit selection. The session PID in the response must match before any output or input is forwarded. `Conn` keeps its buffered frames and remains the sole reader. A cloned socket writer handles input and resize frames under a fresh attachment ID. xterm.js consumes raw byte arrays, not independently decoded strings. Switching views closes the socket; a disconnect does not replay input or attach to a replacement session. New terminals take the active task's `cwd`, including a linked worktree when selected. Task grouping uses live PIDs only as display hints, cleared on exit or monitor disconnect.
+
+The visible terminal cursor belongs to xterm.js. On macOS, WebKit can also animate the caret in its transparent helper textarea. `desktop/ui/terminalCaret.ts` suspends that hidden animation after input settles, without polling, moving focus, or changing the system cursor preference. It skips active composition and selections.
+
+Model discovery reuses each chat's process. `desktop/src/models.rs` projects display fields and wire IDs, not raw provider definitions. Pi confirms `set_model` before another prompt. Codex accepts the selected model on thread and turn requests. The webview reads user-selected files at send time, appending UTF-8 files as named JSON data and sending images as Pi image blocks or Codex image data URLs.
+
+`desktop/src/codex.rs` initializes a private stdio connection and checks the working directory and ephemeral flag returned by `thread/start` before sending the first prompt. Subsequent turns reuse that thread. Acknowledgements and message items are not turn completion. The Rust client matches thread, turn and server request IDs, handles `turn/interrupt`, and projects visible text, tool status and questions rather than passing raw RPC to the webview.
+
+Codex `agentMessage.questions` with asynchronous delivery are not RPC requests. They remain actionable after `turn/completed`, independent of blocking dialogs. The webview sends selected answers as ordinary text on the next turn and clears the choices on acceptance. Dismissal is local and sends nothing.
+
+`desktop/src/git.rs` reads NUL-delimited Git status scoped to the selected folder. The panel requests individual patches by literal path, without optional index writes, external diff drivers or text conversion. Untracked previews recheck the path against Git's untracked, non-ignored files before using `diff --no-index`. Each task binds its chats, terminal launches and Git operations to one canonical directory. Creating a linked worktree starts a new branch at HEAD and preserves the project-relative subdirectory. Ending the task never removes the checkout.
+
+`desktop/ui/diff.ts` groups unified diff runs, then extracts just the selected rows and their two-sided coordinates for a review. Notes and explicit **My edit** markers belong to the task. Rechecking compares the original coordinates and text in the same file and Git view. Hand-offs append to a specific chat draft; only sending uses the agent protocol.
+
+The workspace diff is not an attribution log. Pi edit tool patches accumulate in order; Codex `turn/diff/updated` replaces the current turn aggregate. Not all tools report patches. Pi usage is per assistant message, Codex totals are cumulative per thread, and Codex rate windows are account notifications. There is no repository snapshot per turn, provider polling or new on-disk history.
+
+`desktop/src/git/actions.rs` separates file staging, index commits, pushes and GitHub PRs. Staging checks a literal path and the displayed patch. Commit plans include the entire staged path and object list, including modes, and reject paths outside the visible project. The client rechecks the plan before execution; this is not a lock against concurrent writers. Push uses the reviewed commit and an explicit branch refspec. PR creation checks the remote head and invokes `gh` with explicit repository and branches.
+
 ## Process model
 
 1. A client resolves the runtime directory (`--home`, `NAMVAN_HOME`, or `~/.namvan`).

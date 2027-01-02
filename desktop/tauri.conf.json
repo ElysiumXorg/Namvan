@@ -1,0 +1,21 @@
+{
+  "productName": "Namvan",
+  "identifier": "org.elysiumx.namvan",
+  "build": { "frontendDist": "dist" },
+  "bundle": { "icon": ["gen/icon.png"] },
+  "app": {
+    "windows": [
+      {
+        "title": "Namvan",
+        "width": 1120,
+        "height": 740,
+        "minWidth": 740,
+        "minHeight": 510,
+        "backgroundColor": "#161819"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  }
+}

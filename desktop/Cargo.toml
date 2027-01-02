@@ -1,0 +1,30 @@
+# Copyright © 2026-2027 Debi Kurnia (Namvan contributions)
+# SPDX-License-Identifier: GPL-3.0-only
+# Additional terms under GPL section 7 apply: see NOTICE.md.
+
+[package]
+name = "namvan-desktop"
+version = "0.2.1"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[build-dependencies]
+png = "0.18"
+tauri-build = "2"
+
+[dependencies]
+namvan = { path = ".." }
+serde_json = "1"
+tauri = { version = "2", features = ["custom-protocol"] }
+
+# Use the same AppKit bindings as Tauri for the native folder panel.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSURL"] }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

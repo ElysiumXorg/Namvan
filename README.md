@@ -2,7 +2,9 @@
 
 `namvan` is a small local daemon, CLI, and full-screen terminal UI for running several command-line programs in real PTYs. Sessions keep running when the UI detaches. The UI is a client of the same Unix-socket protocol as the CLI.
 
-Linux and macOS. One binary. The only external Rust crate is `libc`.
+Linux and macOS. The daemon, CLI, and terminal UI share one binary. Their only external Rust crate is `libc`.
+
+The optional [Namvan Desktop prototype for macOS](desktop/README.md) connects to the same daemon for interactive terminals. Organize temporary Pi and Codex chats by task, work in parallel Git worktrees, review selected lines and hand off replies between agents. The desktop client has its own build and dependencies.
 
 Namvan is free software under [GNU GPL version 3 only](LICENSE), with [additional terms](NOTICE.md) for attribution, origin, publicity and trademarks. See [License and trademarks](#license-and-trademarks).
 
