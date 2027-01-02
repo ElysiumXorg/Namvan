@@ -8,7 +8,7 @@
   import Icon from './Icon.svelte';
   import GitActions from './GitActions.svelte';
   import Patch from './Patch.svelte';
-  import { groups, parseDiff, excerpt, locate, reviewDraft, type Change, type Changes, type Review } from './diff';
+  import { groups, parseDiff, excerpt, locate, reviewDraft, sameView, type Change, type Changes, type Review } from './diff';
 
   let { projectId, task, draft, close }: {
     projectId: number; task: Task; draft: (task: Task, agent: Agent, text: string) => void; close: () => void;
@@ -26,20 +26,29 @@
   let view = $state<'workspace' | 'reviews' | 'mine' | Turn>('workspace');
   let mine = $derived(task.reviews.filter(note => note.mine));
   let selection = $derived(task.selection);
-  let start = $derived(selection && selection.kind === selected?.kind && selection.path === selected.path && preview
+  let start = $derived(selection && sameView(selection, selected) && preview
     ? locate(preview.blocks, selection.lines) : undefined);
   let anchor: number | undefined;
 
-  async function show(file: Change) {
+  async function show(file: Change, keepView = false) {
     const request = ++revision;
     selected = file;
-    anchor = undefined;
-    text = undefined;
+    // Keep the scroll container and comment editor mounted across refreshes.
+    if (!keepView) {
+      anchor = undefined;
+      text = undefined;
+    }
     error = '';
     try {
       const result = await invoke<string>('git_patch', { projectId, taskId: task.id, path: file.path, kind: file.kind });
-      if (request === revision) text = result;
-    } catch (e) { if (request === revision) error = String(e); }
+      if (request !== revision) return;
+      if (result !== text) anchor = undefined;
+      text = result;
+    } catch (e) {
+      if (request !== revision) return;
+      text = undefined;
+      error = String(e);
+    } finally { if (request === revision) loading = false; }
   }
 
   export async function refresh() {
@@ -47,25 +56,24 @@
     const wanted = selection ?? selected;
     loading = true;
     error = '';
-    text = undefined;
     try {
       const result = await invoke<Changes>('git_changes', { projectId, taskId: task.id });
       if (request !== revision) return;
       changes = result;
-      selected = result.files.find(f => f.kind === wanted?.kind && f.path === wanted.path)
-        ?? result.files.find(f => f.path === wanted?.path);
+      const file = result.files.find(f => sameView(f, wanted)) ?? result.files.find(f => f.path === wanted?.path);
+      if (file) return show(file, sameView(file, selected));
+      selected = text = undefined;
       loading = false;
-      if (selected) await show(selected);
     } catch (e) {
       if (request !== revision) return;
-      changes = selected = undefined;
+      changes = selected = text = undefined;
       error = String(e);
       loading = false;
     }
   }
 
   async function stage() {
-    if (!selected || text == null || staging) return;
+    if (!selected || text == null || loading || staging) return;
     staging = true;
     try {
       await invoke('git_stage', { projectId, taskId: task.id, path: selected.path, kind: selected.kind, preview: text });
@@ -86,6 +94,8 @@
   }
 
   function check(note: Review) {
+    // Locate the saved lines in a fresh patch, never in the cached preview.
+    text = undefined;
     task.selection = note;
     view = 'workspace';
     void refresh();
@@ -180,7 +190,7 @@
         </div>
       {/if}
     {/if}
-    {#if loading}<p>Checking this project…</p>
+    {#if loading && !preview}<p>Checking this project…</p>
     {:else if error}<p class="error" role="alert">{error}</p>
     {:else if !changes?.files.length}<p>No changes in this project.</p>
     {:else if !selected}<p>{selection ? 'This path is no longer in the list.' : 'All changes in this folder, including other tasks. Select a file to view its diff.'}</p>
@@ -191,7 +201,7 @@
           <b class="A">+{preview.added}</b><b class="D">−{preview.removed}</b>
         {/if}
         {#if preview && (selected.kind === 'unstaged' || selected.kind === 'untracked')}
-          <button class="icon" disabled={staging} onclick={stage}>Stage file</button>
+          <button class="icon" disabled={loading || staging} onclick={stage}>Stage file</button>
         {/if}
       </div>
       {#if !preview}<p>Loading diff…</p>
@@ -201,7 +211,7 @@
         {#if !selection && (preview.added || preview.removed)}<div class="hint">Click a line number to review · Shift-click for a range</div>{/if}
       {/if}
     {/if}
-    {#if selection && !loading && (preview || !selected)}
+    {#if selection && !error && (preview || (!selected && !loading))}
       {const note = $derived(selection)}
       <article>
         <div class="controls">

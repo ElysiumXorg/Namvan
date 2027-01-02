@@ -11,6 +11,11 @@ export const groups = [
 export type Change = { kind: typeof groups[number]['kind']; status: string; path: string };
 export type Changes = { branch: string; files: Change[] };
 
+// A staged and an unstaged patch for one path are different views.
+export function sameView(file: Pick<Change, 'path' | 'kind'>, other?: Pick<Change, 'path' | 'kind'>) {
+  return file.kind === other?.kind && file.path === other.path;
+}
+
 export type Block = {
   kind: 'meta' | 'hunk' | 'context' | 'added' | 'removed';
   before: string; after: string; text: string; start: number; count: number;

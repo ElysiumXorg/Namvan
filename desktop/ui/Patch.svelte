@@ -2,6 +2,7 @@
      SPDX-License-Identifier: GPL-3.0-only
      Additional terms under GPL section 7 apply: see NOTICE.md. -->
 <script lang="ts">
+  import { onMount } from 'svelte';
   import type { Block } from './diff';
 
   let { blocks, start, count = 0, select }: {
@@ -9,6 +10,13 @@
   } = $props();
   const lineHeight = 20;
   let cursor = $state(-1);
+  let viewport = $state<HTMLDivElement>();
+
+  // Reveal the first matching run on recheck, not on later agent updates
+  // while the user may be reading a different part of the same file.
+  onMount(() => {
+    viewport?.querySelector('i')?.scrollIntoView({ block: 'center', inline: 'nearest' });
+  });
 
   // Keep one gutter per run, even for a large new file. The numbers are
   // fixed-height, independent of horizontal scroll or the window's scale.
@@ -29,7 +37,7 @@
 </script>
 
 {#if select && blocks.some(b => b.count)}
-  <div class="patch" role="region" aria-label="File diff">{@render lines()}</div>
+  <div class="patch" role="region" aria-label="File diff" bind:this={viewport}>{@render lines()}</div>
 {:else}
   <div class="patch" role="textbox" aria-readonly="true" aria-multiline="true" aria-label="File diff" tabindex="0">{@render lines()}</div>
 {/if}

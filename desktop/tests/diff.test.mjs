@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { excerpt, locate, parseDiff, reviewDraft } from '../ui/diff.ts';
+import { excerpt, locate, parseDiff, reviewDraft, sameView } from '../ui/diff.ts';
 
 test('diff numbers follow each hunk, including added lines that resemble file headers', () => {
   const patch = ['--- a/file', '+++ b/file', '@@ -2,2 +2,3 @@', ' a', '-old', '\\ No newline at end of file',
@@ -45,6 +45,19 @@ test('range review sends the literal path and anchored rows, never context or he
   for (const changed of ['@@ -4 +4 @@\n-old\n+fixed', '@@ -5 +5 @@\n-old\n+new', '@@ -4 +4,0 @@\n-old', '']) {
     assert.equal(locate(parseDiff(changed).blocks, lines), undefined);
   }
+});
+
+test('refresh keeps the same Git view and locates a saved range deep in a new preview', () => {
+  const file = { path: 'catalog.csv', kind: 'untracked', status: '?' };
+  const patch = '@@ -0,0 +1,12000 @@\n' + Array.from({ length: 12000 }, (_, i) => `+row ${i + 1}\n`).join('');
+  const lines = excerpt(parseDiff(patch).blocks, 11987, 11989);
+  assert.deepEqual(lines.map(row => row.after), [11988, 11989, 11990]);
+  assert.ok(sameView({ ...file }, file));
+  assert.equal(locate(parseDiff(patch).blocks, lines), 11987);
+  assert.equal(locate(parseDiff(patch.replace('row 11989', 'changed')).blocks, lines), undefined);
+  assert.ok(!sameView(file, undefined));
+  assert.ok(!sameView(file, { ...file, path: 'other.csv' }));
+  assert.ok(!sameView({ ...file, kind: 'unstaged' }, { ...file, kind: 'staged' }));
 });
 
 test('tool patches keep adjacent file headers out of the selected source lines', () => {
